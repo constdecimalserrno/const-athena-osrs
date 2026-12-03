@@ -1,4 +1,4 @@
-# consts-osrs
+# const-athena-osrs
 
 RuneLite plugins for Old School RuneScape ( OSRS ), by const. One Gradle build, one plugin per folder.
 
@@ -12,7 +12,7 @@ RuneLite plugins for Old School RuneScape ( OSRS ), by const. One Gradle build, 
 
 ![The consts-EXP status panel: Idle flashes yellow, Inv Full magenta, then Forestry lime, naming the event](consts-exp/screenshots/status-panel.gif)
 
-More at [constdecimalserrno.dev/consts-osrs](https://constdecimalserrno.dev/consts-osrs/).
+More at [constdecimalserrno.dev/const-athena-osrs](https://constdecimalserrno.dev/const-athena-osrs/).
 
 ## Run it
 
@@ -55,14 +55,14 @@ The plugin shows up in RuneLite's plugin list. Its settings live under the wrenc
 
 ### Play kit
 
-For a machine that plays without building: `./gradlew playKit` writes `build/play-kit/`, with `consts-osrs.jar`, RuneLite and every plugin in one jar, and `play.sh`, which starts it on Java 11 (Temurin 11's macOS path, or `RUNELITE_JAVA_HOME`). Copy the folder over and run `play.sh`; the Jagex account step above is needed there too. The jar holds the RuneLite of the day it was built, so after a RuneLite update build it again with `./gradlew playKit --refresh-dependencies`.
+For a machine that plays without building: `./gradlew playKit` writes `build/play-kit/`, with `const-athena-osrs.jar`, RuneLite and every plugin in one jar, and `play.sh`, which starts it on Java 11 (Temurin 11's macOS path, or `RUNELITE_JAVA_HOME`). Copy the folder over and run `play.sh`; the Jagex account step above is needed there too. The jar holds the RuneLite of the day it was built, so after a RuneLite update build it again with `./gradlew playKit --refresh-dependencies`.
 
-Each [release](https://github.com/constdecimalserrno/consts-osrs/releases) attaches a compiled plugin jar. Plugins are versioned and tagged on their own: `consts-destination-v1.0.0`, and consts-EXP from `consts-exp-v2.0.0` on. As consts-AFK it was tagged `consts-afk-v1.8.0` to `consts-afk-v1.14.0`, and plain `v1.0.0` to `v1.7.0` before that. Build them yourself with `./gradlew jar`; they land in `<plugin>/build/libs/`.
+Each [release](https://github.com/constdecimalserrno/const-athena-osrs/releases) attaches a compiled plugin jar. Plugins are versioned and tagged on their own: `consts-destination-v1.0.0`, and consts-EXP from `consts-exp-v2.0.0` on. As consts-AFK it was tagged `consts-afk-v1.8.0` to `consts-afk-v1.14.0`, and plain `v1.0.0` to `v1.7.0` before that. Build them yourself with `./gradlew jar`; they land in `<plugin>/build/libs/`.
 
 ## Project structure
 
 ```
-consts-osrs/
+const-athena-osrs/
 ├── build.gradle                  # Shared config: Java 11, RuneLite, tests
 ├── settings.gradle               # One include per plugin
 ├── run.sh                        # Build and launch
