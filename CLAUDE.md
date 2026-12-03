@@ -1,4 +1,4 @@
-# consts-osrs
+# const-athena-osrs
 
 RuneLite plugins for Old School RuneScape, published under the pseudonym `constdecimalserrno`: consts-EXP in `consts-exp/`, consts-Destination in `consts-destination/`, consts-Leaderboard in `consts-leaderboard/`, consts-Models in `consts-models/` and consts-World in `consts-world/`.
 
@@ -7,9 +7,9 @@ RuneLite plugins for Old School RuneScape, published under the pseudonym `constd
 - **Presentation follows every big change.** A change a player would notice (an alert, a preset, the settings layout, the status panel, a new feature) isn't done until, in the same pass:
   1. The plugin's README says so (for consts-EXP: presets table, alerts table, Settings, Training guide). Update the root README too if a plugin's one-line summary changed.
   2. The README's GIF and screenshots still match what the plugin shows. When the status panel changes, change the landing page hero first, then re-render the GIF from it.
-  3. The landing page, https://constdecimalserrno.dev/consts-osrs/, says the same: `src/pages/consts-osrs.astro` in the blog repo (one carousel slide and one section per plugin), its link card (`node scripts/shoot-card.mjs consts-osrs`) and the portfolio entry. Then it's deployed with the blog's own `npm run publish`.
+  3. The landing page, https://constdecimalserrno.dev/const-athena-osrs/, says the same: `src/pages/const-athena-osrs.astro` in the blog repo (one carousel slide and one section per plugin), its link card (`node scripts/shoot-card.mjs const-athena-osrs`) and the portfolio entry. Then it's deployed with the blog's own `npm run publish`.
 - **The pseudonym only.** No real name, home-directory path or OS username in any file, commit, issue or PR. Grep for home-directory paths before every push. Commits use the repo-local identity `constdecimalserrno <279822888+constdecimalserrno@users.noreply.github.com>`.
-- **Quote a plugin's name only after its label.** Where a title says what the thing is, the name goes in quotes after "OSRS plugin": release titles (`OSRS plugin "consts-EXP" v2.0`), and on the blog the landing page title and the portfolio heading (`OSRS plugins “consts-osrs”`, curly quotes there). Everywhere else the name stands bare: body copy, headings, chapter tabs, READMEs, the repo description, release notes.
+- **Quote a plugin's name only after its label.** Where a title says what the thing is, the name goes in quotes after "OSRS plugin": release titles (`OSRS plugin "consts-EXP" v2.0`), and on the blog the landing page title and the portfolio heading (`OSRS plugins “const-athena-osrs”`, curly quotes there). Everywhere else the name stands bare: body copy, headings, chapter tabs, READMEs, the repo description, release notes.
 - **Don't build where RuneLite runs.** `./run.sh` launches RuneLite from this folder's build output, so a build here can pull classes out from under a running client. Build and test in a copy or a git worktree instead.
 
 ## Build and release

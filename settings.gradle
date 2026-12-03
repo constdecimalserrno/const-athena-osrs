@@ -1,4 +1,4 @@
-rootProject.name = 'consts-osrs'
+rootProject.name = 'const-athena-osrs'
 
 include 'consts-exp'
 include 'consts-destination'
