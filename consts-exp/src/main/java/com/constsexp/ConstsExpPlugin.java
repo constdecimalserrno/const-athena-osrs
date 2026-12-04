@@ -190,6 +190,7 @@ public class ConstsExpPlugin extends Plugin
     private volatile ScheduledFuture<?> aggroFuture;
 
     private volatile boolean sessionActive;
+    private volatile boolean externalSoundMuted;
     private volatile long startupDelayUntilMillis;
     private volatile long alertsPausedUntilMillis;
     private volatile long lastUserInteractionMillis = System.currentTimeMillis();
@@ -691,6 +692,86 @@ public class ConstsExpPlugin extends Plugin
         return burst != null ? burst.isPanelLit(now) : isFlashing(type, now);
     }
 
+    /** True while any alert is actively firing and not silenced by a click pause. */
+    public boolean isAnyAlertFiring()
+    {
+        return getActiveAlertLabel() != null;
+    }
+
+    /** The label of the highest-priority alert firing right now, or null when none is active. */
+    public String getActiveAlertLabel()
+    {
+        if (!isTracking())
+        {
+            return null;
+        }
+
+        long now = System.currentTimeMillis();
+        for (AlertType type : AlertType.values())
+        {
+            if (isAlertActivelyFiring(type, now))
+            {
+                return activeAlertLabel(type);
+            }
+        }
+        return null;
+    }
+
+    /** Allows a local companion plugin to silence alert chimes without mutating persisted settings. */
+    public void setExternalSoundMuted(boolean muted)
+    {
+        this.externalSoundMuted = muted;
+    }
+
+    public boolean isExternalSoundMuted()
+    {
+        return externalSoundMuted;
+    }
+
+    private boolean isAlertActivelyFiring(AlertType type, long now)
+    {
+        if (isSilencedByClick(type))
+        {
+            return false;
+        }
+        BurstAlert burst = bursts.get(type);
+        return burst != null ? burst.isPanelLit(now) : isFlashing(type, now);
+    }
+
+    private String activeAlertLabel(AlertType type)
+    {
+        switch (type)
+        {
+            case HEALTH:
+                return "Low HP";
+            case PRAYER:
+                return "Low Prayer";
+            case IDLE:
+                return "Idle";
+            case AGGRO:
+                return "Aggro expired";
+            case LOGOUT:
+                return "Logout soon";
+            case POTION:
+                return "Potion expiring";
+            case RANDOM:
+                return "Random event";
+            case CANNON:
+                return "Cannon empty";
+            case INVENTORY_FULL:
+                return "Inventory full";
+            case SALVAGE:
+                return "Salvage";
+            case CARGO:
+                return "Cargo full";
+            case FORESTRY:
+                ForestryEvent event = lastForestryEvent;
+                return event != null ? "Forestry: " + event.getLabel() : "Forestry";
+            default:
+                return type.getLabel();
+        }
+    }
+
     List<Color> getCurrentFlashColors()
     {
         if (!config.enableScreenFlash() || !isTracking())
@@ -842,7 +923,7 @@ public class ConstsExpPlugin extends Plugin
 
     private void beep()
     {
-        if (config.enableAllSoundAlerts() && !isStartupDelayActive())
+        if (!externalSoundMuted && config.enableAllSoundAlerts() && !isStartupDelayActive())
         {
             playAlertSound();
         }

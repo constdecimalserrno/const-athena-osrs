@@ -1399,6 +1399,62 @@ public class ConstsExpPluginTest
         return object;
     }
 
+    @Test
+    public void externalSoundMuteShouldSilenceBeepsAndRestoreWhenUnmuted() throws Exception
+    {
+        runOnClientThread();
+        when(config.enableAllSoundAlerts()).thenReturn(true);
+        when(config.alertSound()).thenReturn(AlertSound.COINS);
+        when(config.soundVolume()).thenReturn(96);
+
+        plugin.setExternalSoundMuted(true);
+        assertTrue(plugin.isExternalSoundMuted());
+        invokePrivate("beep");
+        verify(client, never()).playSoundEffect(anyInt(), anyInt());
+
+        plugin.setExternalSoundMuted(false);
+        assertFalse(plugin.isExternalSoundMuted());
+        invokePrivate("beep");
+        verify(client).playSoundEffect(SoundEffectID.GE_COIN_TINKLE, 96);
+    }
+
+    @Test
+    public void activeAlertLabelShouldTrackFiringAlertsAndClearOnInteractionOrLogout() throws Exception
+    {
+        when(client.getGameState()).thenReturn(GameState.LOGGED_IN);
+        when(config.enableHealthAlert()).thenReturn(true);
+        when(config.healthThreshold()).thenReturn(50);
+        when(config.enableTimerAlert()).thenReturn(true);
+        when(client.getBoostedSkillLevel(Skill.HITPOINTS)).thenReturn(99);
+
+        assertFalse(plugin.isAnyAlertFiring());
+        assertNull(plugin.getActiveAlertLabel());
+
+        // Trigger Health loop alert
+        when(client.getBoostedSkillLevel(Skill.HITPOINTS)).thenReturn(10);
+        invokePrivate("evaluateAlerts");
+        assertTrue(plugin.isAnyAlertFiring());
+        assertEquals("Low HP", plugin.getActiveAlertLabel());
+
+        // User interaction silences click-dismissible alert during pause window
+        invokePrivate("onUserInteraction");
+        assertFalse(plugin.isAnyAlertFiring());
+        assertNull(plugin.getActiveAlertLabel());
+
+        // Clear pause and recover HP, then expire aggro
+        setField("alertsPausedUntilMillis", 0L);
+        when(client.getBoostedSkillLevel(Skill.HITPOINTS)).thenReturn(99);
+        invokePrivate("evaluateAlerts");
+        setField("aggroExpiredAwaitingReset", true);
+        assertTrue(plugin.isAnyAlertFiring());
+        assertEquals("Aggro expired", plugin.getActiveAlertLabel());
+
+        // Logged out stops tracking
+        when(client.getGameState()).thenReturn(GameState.LOGIN_SCREEN);
+        assertFalse(plugin.isAnyAlertFiring());
+        assertNull(plugin.getActiveAlertLabel());
+    }
+
     private void runClientThreadNow() throws Exception
     {
         doAnswer(invocation ->
