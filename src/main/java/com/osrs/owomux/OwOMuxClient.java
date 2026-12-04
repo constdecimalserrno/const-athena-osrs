@@ -25,18 +25,38 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Process IPC client for `owo-mux ctl` (external app registration, status updates, zero-polling watch-stage stream,
- * and session close). All failures are caught and logged so RuneLite keeps running smoothly when OwO Mux is absent.
+ * Process IPC client for `owo-mux ctl` (external app registration/adoption, status updates, zero-polling watch-stage
+ * stream, and session release/close). All failures are caught and logged so RuneLite keeps running smoothly when OwO
+ * Mux is absent.
  */
 public final class OwOMuxClient
 {
     private static final Logger log = LoggerFactory.getLogger(OwOMuxClient.class);
 
+    static final String ADOPT_SESSION_ENV = "OWO_MUX_SESSION_ID";
     private static final String DEFAULT_TITLE = "OSRS";
     private static final String APP_NAME = "RuneLite";
     private static final long COMMAND_TIMEOUT_MS = 3_000L;
     private static final long CLOSE_TIMEOUT_MS = 2_000L;
     private static final long STOP_WAIT_MS = 250L;
+
+    @FunctionalInterface
+    interface CommandRunner
+    {
+        Optional<String> run(List<String> args, long timeoutMs);
+    }
+
+    private final CommandRunner commandRunner;
+
+    public OwOMuxClient()
+    {
+        this.commandRunner = OwOMuxClient::runProcess;
+    }
+
+    OwOMuxClient(CommandRunner commandRunner)
+    {
+        this.commandRunner = commandRunner;
+    }
 
     public Optional<Path> resolveBinary(String overridePath)
     {
@@ -86,7 +106,29 @@ public final class OwOMuxClient
         return Optional.empty();
     }
 
-    static List<String> buildRegisterArgs(String binPath, String title, String folder, long pid)
+    static Long parseAdoptSessionId(String raw)
+    {
+        if (raw == null)
+        {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty())
+        {
+            return null;
+        }
+        try
+        {
+            long parsed = Long.parseLong(trimmed);
+            return parsed > 0L ? parsed : null;
+        }
+        catch (NumberFormatException ex)
+        {
+            return null;
+        }
+    }
+
+    static List<String> buildRegisterArgs(String binPath, String title, String folder, long pid, Long adoptSessionId)
     {
         String resolvedTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : DEFAULT_TITLE;
         List<String> args = new ArrayList<>();
@@ -104,6 +146,11 @@ public final class OwOMuxClient
         {
             args.add("--folder");
             args.add(folder.trim());
+        }
+        if (adoptSessionId != null && adoptSessionId > 0L)
+        {
+            args.add("--adopt-session");
+            args.add(Long.toString(adoptSessionId));
         }
         return args;
     }
@@ -130,6 +177,11 @@ public final class OwOMuxClient
     static List<String> buildWatchStageArgs(String binPath, long sessionId)
     {
         return List.of(binPath, "ctl", "session", "watch-stage", "--id", Long.toString(sessionId));
+    }
+
+    static List<String> buildReleaseAppArgs(String binPath, long sessionId)
+    {
+        return List.of(binPath, "ctl", "session", "release-app", "--id", Long.toString(sessionId));
     }
 
     static List<String> buildCloseArgs(String binPath, long sessionId)
@@ -169,21 +221,31 @@ public final class OwOMuxClient
         }
     }
 
-    public OptionalLong registerApp(Path bin, String title, String folder, long pid)
+    public OptionalLong registerApp(Path bin, String title, String folder, long pid, Long adoptSessionId)
     {
-        Optional<String> output = runCommand(buildRegisterArgs(bin.toString(), title, folder, pid), COMMAND_TIMEOUT_MS);
+        Optional<String> output = commandRunner.run(
+            buildRegisterArgs(bin.toString(), title, folder, pid, adoptSessionId), COMMAND_TIMEOUT_MS);
         return output.map(OwOMuxClient::parseSessionId).orElseGet(OptionalLong::empty);
     }
 
     public boolean setStatus(Path bin, long sessionId, String status, String subtitle)
     {
-        return runCommand(buildSetStatusArgs(bin.toString(), sessionId, status, subtitle), COMMAND_TIMEOUT_MS)
+        return commandRunner.run(buildSetStatusArgs(bin.toString(), sessionId, status, subtitle), COMMAND_TIMEOUT_MS)
             .isPresent();
+    }
+
+    public void releaseApp(Path bin, long sessionId)
+    {
+        Optional<String> released = commandRunner.run(buildReleaseAppArgs(bin.toString(), sessionId), CLOSE_TIMEOUT_MS);
+        if (!released.isPresent())
+        {
+            closeSession(bin, sessionId);
+        }
     }
 
     public void closeSession(Path bin, long sessionId)
     {
-        runCommand(buildCloseArgs(bin.toString(), sessionId), CLOSE_TIMEOUT_MS);
+        commandRunner.run(buildCloseArgs(bin.toString(), sessionId), CLOSE_TIMEOUT_MS);
     }
 
     public StageWatcher createWatchStage(Path bin, long sessionId,
@@ -201,7 +263,7 @@ public final class OwOMuxClient
         return new StageWatcher(process, onSnapshot, onDisconnect);
     }
 
-    private Optional<String> runCommand(List<String> args, long timeoutMs)
+    private static Optional<String> runProcess(List<String> args, long timeoutMs)
     {
         Process process = null;
         try

@@ -125,7 +125,7 @@ public class OwOMuxBridgePlugin extends Plugin
         started = false;
         mouseManager.unregisterMouseListener(interactionListener);
         removeShutdownHook();
-        disconnectAndCloseSession();
+        disconnectAndReleaseSession();
         releaseWindowAlwaysOnTop();
         setConstsExpSoundMuted(false);
 
@@ -180,7 +180,7 @@ public class OwOMuxBridgePlugin extends Plugin
             {
                 exec.execute(() ->
                 {
-                    disconnectAndCloseSession();
+                    disconnectAndReleaseSession();
                     releaseWindowAlwaysOnTop();
                 });
             }
@@ -210,7 +210,7 @@ public class OwOMuxBridgePlugin extends Plugin
         {
             exec.execute(() ->
             {
-                disconnectAndCloseSession();
+                disconnectAndReleaseSession();
                 if (config.enableBridge())
                 {
                     connectIfNeeded();
@@ -241,7 +241,9 @@ public class OwOMuxBridgePlugin extends Plugin
 
         Path bin = binOpt.get();
         long pid = ProcessHandle.current().pid();
-        OptionalLong sessionIdOpt = muxClient.registerApp(bin, config.sessionTitle(), config.sessionFolder(), pid);
+        Long adoptSessionId = OwOMuxClient.parseAdoptSessionId(System.getenv(OwOMuxClient.ADOPT_SESSION_ENV));
+        OptionalLong sessionIdOpt = muxClient.registerApp(
+            bin, config.sessionTitle(), config.sessionFolder(), pid, adoptSessionId);
         if (!sessionIdOpt.isPresent())
         {
             log.debug("OwO Mux not reachable; retrying in {}s", RECONNECT_DELAY_SECONDS);
@@ -260,7 +262,7 @@ public class OwOMuxBridgePlugin extends Plugin
         catch (IOException ex)
         {
             log.debug("Failed to start owo-mux watch-stage: {}", ex.getMessage());
-            muxClient.closeSession(bin, sessionId);
+            muxClient.releaseApp(bin, sessionId);
             scheduleReconnect();
             return;
         }
@@ -270,7 +272,7 @@ public class OwOMuxBridgePlugin extends Plugin
             if (!started || !config.enableBridge())
             {
                 watcher.close();
-                muxClient.closeSession(bin, sessionId);
+                muxClient.releaseApp(bin, sessionId);
                 return;
             }
             cancelReconnectLocked();
@@ -335,16 +337,16 @@ public class OwOMuxBridgePlugin extends Plugin
         }
     }
 
-    private void disconnectAndCloseSession()
+    private void disconnectAndReleaseSession()
     {
-        Path binToClose;
-        long sessionIdToClose;
+        Path binToRelease;
+        long sessionIdToRelease;
         synchronized (bridgeLock)
         {
             cancelReconnectLocked();
             closeWatcherLocked();
-            binToClose = activeBin;
-            sessionIdToClose = activeSessionId;
+            binToRelease = activeBin;
+            sessionIdToRelease = activeSessionId;
             activeBin = null;
             activeSessionId = -1L;
             lastSnapshot = null;
@@ -352,16 +354,16 @@ public class OwOMuxBridgePlugin extends Plugin
         }
 
         setConstsExpSoundMuted(false);
-        if (binToClose != null && sessionIdToClose > 0L)
+        if (binToRelease != null && sessionIdToRelease > 0L)
         {
-            muxClient.closeSession(binToClose, sessionIdToClose);
+            muxClient.releaseApp(binToRelease, sessionIdToRelease);
         }
     }
 
     private void cleanupOnJvmShutdown()
     {
         started = false;
-        disconnectAndCloseSession();
+        disconnectAndReleaseSession();
     }
 
     private void closeWatcherLocked()
