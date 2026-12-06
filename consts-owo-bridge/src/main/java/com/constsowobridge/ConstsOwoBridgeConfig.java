@@ -1,13 +1,13 @@
-package com.osrs.owomux;
+package com.constsowobridge;
 
 import net.runelite.client.config.Config;
 import net.runelite.client.config.ConfigGroup;
 import net.runelite.client.config.ConfigItem;
 
-@ConfigGroup(OwOMuxBridgeConfig.GROUP)
-public interface OwOMuxBridgeConfig extends Config
+@ConfigGroup(ConstsOwoBridgeConfig.GROUP)
+public interface ConstsOwoBridgeConfig extends Config
 {
-    String GROUP = "owomuxbridge";
+    String GROUP = "constsowobridge";
     String ENABLE_BRIDGE_KEY = "enableBridge";
     String MUTE_CHIMES_KEY = "muteChimesWhenConnected";
     String DOCK_TO_PANE_KEY = "dockToTerminalPane";

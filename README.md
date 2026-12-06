@@ -9,6 +9,7 @@ RuneLite plugins for Old School RuneScape ( OSRS ), by const. One Gradle build, 
 | [consts-Leaderboard](consts-leaderboard/) | Any player's skills from the hiscores in a sidebar panel: right-click and Lookup, click a friend, or one button for your own. Levels stop at 99: a 99 is yellow, the lowest skill red. Cut down from RuneLite's HiScore. |
 | [consts-Models](consts-models/) | Export any model in the game, or the area around you: right-click Export Model, turn it in a viewer, play and step a player's or NPC's animations, take out the pieces you don't want, and save it as OBJ, PLY or GLB with its animations, for Blender and other 3D software. Built on the Plugin Hub's Model Exporter. |
 | [consts-World](consts-world/) | A world switcher that opens on your hot list: star the worlds you hop between once, then hop with a click. Search and sort either tab, the hot list or all worlds, by activity, number or region. Starts you back on the world you were last on. Cut down from RuneLite's World Hopper. |
+| [consts-OwO-Bridge](consts-owo-bridge/) | Connects RuneLite to a local OwO Mux instance: shows RuneLite as a sidebar session, surfaces consts-EXP alerts and logged-out status, hands off alert chimes while connected, and docks cleanly into the center stage pane. |
 
 ![The consts-EXP status panel: Idle flashes yellow, Inv Full magenta, then Forestry lime, naming the event](consts-exp/screenshots/status-panel.gif)
 
@@ -86,10 +87,14 @@ const-athena-osrs/
 │   ├── runelite-plugin.properties
 │   ├── icon.png
 │   └── src/main/java/com/constsmodels/...
-└── consts-world/
+├── consts-world/
+│   ├── runelite-plugin.properties
+│   ├── icon.png
+│   └── src/main/java/com/constsworld/...
+└── consts-owo-bridge/
     ├── runelite-plugin.properties
     ├── icon.png
-    └── src/main/java/com/constsworld/...
+    └── src/main/java/com/constsowobridge/...
 ```
 
 Each plugin is a Gradle subproject with its own version. Shared settings live in the root `build.gradle`; a plugin's own `build.gradle` holds its `version` and any overrides.

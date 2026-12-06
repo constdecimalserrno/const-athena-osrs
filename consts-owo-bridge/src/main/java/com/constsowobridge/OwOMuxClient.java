@@ -1,4 +1,4 @@
-package com.osrs.owomux;
+package com.constsowobridge;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -252,7 +252,6 @@ public final class OwOMuxClient
         Consumer<StageDockController.StageSnapshot> onSnapshot, Runnable onDisconnect) throws IOException
     {
         ProcessBuilder builder = new ProcessBuilder(buildWatchStageArgs(bin.toString(), sessionId));
-        builder.redirectError(ProcessBuilder.Redirect.DISCARD);
         Process process = builder.start();
         return new StageWatcher(process, onSnapshot, onDisconnect);
     }
@@ -399,11 +398,41 @@ public final class OwOMuxClient
             }
             finally
             {
+                String stderrLine = readFirstStderrLine();
                 terminateProcess();
                 if (!closed.get())
                 {
+                    if (stderrLine != null && !stderrLine.isEmpty())
+                    {
+                        log.debug("owo-mux watch-stage disconnected: {}", stderrLine);
+                    }
                     onDisconnect.run();
                 }
+            }
+        }
+
+        private String readFirstStderrLine()
+        {
+            if (process.getErrorStream() == null)
+            {
+                return null;
+            }
+            try
+            {
+                if (process.getErrorStream().available() <= 0 && process.isAlive())
+                {
+                    return null;
+                }
+                try (BufferedReader err = new BufferedReader(
+                    new InputStreamReader(process.getErrorStream(), StandardCharsets.UTF_8)))
+                {
+                    String line = err.readLine();
+                    return line != null ? line.trim() : null;
+                }
+            }
+            catch (IOException ignored)
+            {
+                return null;
             }
         }
 

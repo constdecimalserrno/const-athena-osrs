@@ -1,7 +1,8 @@
-package com.osrs.owomux;
+package com.constsowobridge;
 
 import com.constsexp.ConstsExpPlugin;
 import com.google.inject.Provides;
+import java.awt.BorderLayout;
 import java.awt.Canvas;
 import java.awt.Frame;
 import java.awt.Rectangle;
@@ -17,12 +18,18 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import javax.inject.Inject;
 import javax.swing.JFrame;
+import javax.swing.JLabel;
+import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
+import javax.swing.border.CompoundBorder;
+import javax.swing.border.EmptyBorder;
+import javax.swing.border.MatteBorder;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
 import net.runelite.client.config.ConfigManager;
+import net.runelite.client.eventbus.EventBus;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.input.MouseAdapter;
@@ -31,31 +38,58 @@ import net.runelite.client.input.MouseManager;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.plugins.PluginManager;
+import net.runelite.client.ui.ClientToolbar;
+import net.runelite.client.ui.ColorScheme;
 import net.runelite.client.ui.ContainableFrame;
+import net.runelite.client.ui.FontManager;
+import net.runelite.client.ui.NavigationButton;
+import net.runelite.client.ui.components.colorpicker.ColorPickerManager;
+import net.runelite.client.util.ImageUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 @PluginDescriptor(
-    name = "OwO Mux Bridge",
-    description = "Local bridge to OwO Mux for sidebar attention/logged-out states, chime handoff, and pixel-locked pane docking.",
+    name = ConstsOwoBridgePlugin.NAME,
+    description = ConstsOwoBridgePlugin.DESCRIPTION,
     tags = {"owo", "mux", "bridge", "window", "dock", "alerts"}
 )
-public class OwOMuxBridgePlugin extends Plugin
+public class ConstsOwoBridgePlugin extends Plugin
 {
-    private static final Logger log = LoggerFactory.getLogger(OwOMuxBridgePlugin.class);
-    private static final long RECONNECT_DELAY_SECONDS = 5L;
+    static final String NAME = "consts-OwO-Bridge";
+    static final String DESCRIPTION = "Connects RuneLite to a local OwO Mux instance for sidebar status, chime handoff, and pixel-locked pane docking";
+    static final String ABOUT_TITLE = "About OwO Mux";
+    static final String ABOUT_BODY = "OwO Mux is a native macOS desktop cockpit for running parallel AI coding agents and terminal sessions in one window. With this bridge enabled, RuneLite appears as a sidebar session in OwO Mux, surfaces consts-EXP alerts and logged-out status, hands off alert chimes while connected, and docks cleanly into the center stage pane.";
+
+    private static final Logger log = LoggerFactory.getLogger(ConstsOwoBridgePlugin.class);
+    static final long RECONNECT_BASE_DELAY_SECONDS = 5L;
+    static final long RECONNECT_MAX_DELAY_SECONDS = 30L;
 
     @Inject
     private Client client;
 
     @Inject
-    private OwOMuxBridgeConfig config;
+    private ConstsOwoBridgeConfig config;
+
+    @Inject
+    private ConfigManager configManager;
+
+    @Inject
+    private ClientToolbar clientToolbar;
+
+    @Inject
+    private ColorPickerManager colorPickerManager;
+
+    @Inject
+    private EventBus eventBus;
 
     @Inject
     private PluginManager pluginManager;
 
     @Inject
     private MouseManager mouseManager;
+
+    private ConfigSidePanel configPanel;
+    private NavigationButton navButton;
 
     private final OwOMuxClient muxClient = new OwOMuxClient();
     private final OwOMuxStateMapper.Deduplicator deduplicator = new OwOMuxStateMapper.Deduplicator();
@@ -69,6 +103,8 @@ public class OwOMuxBridgePlugin extends Plugin
     private volatile boolean started;
     private volatile Path activeBin;
     private volatile long activeSessionId = -1L;
+    private volatile long lastLoggedSessionId = -1L;
+    private int consecutiveDisconnects;
     private OwOMuxClient.StageWatcher stageWatcher;
     private volatile StageDockController.StageSnapshot lastSnapshot;
     private volatile OwOMuxStateMapper.StatusUpdate lastMappedStatus;
@@ -87,23 +123,33 @@ public class OwOMuxBridgePlugin extends Plugin
     };
 
     @Provides
-    OwOMuxBridgeConfig provideConfig(ConfigManager configManager)
+    ConstsOwoBridgeConfig provideConfig(ConfigManager configManager)
     {
-        return configManager.getConfig(OwOMuxBridgeConfig.class);
+        return configManager.getConfig(ConstsOwoBridgeConfig.class);
     }
 
     @Override
     protected void startUp()
     {
         started = true;
+        configPanel = sidePanel(configManager, colorPickerManager, config, this);
+        eventBus.register(configPanel);
+        navButton = NavigationButton.builder()
+            .tooltip(NAME)
+            .icon(ImageUtil.loadImageResource(getClass(), "panel_icon.png"))
+            .priority(9)
+            .panel(configPanel)
+            .build();
+        clientToolbar.addNavigation(navButton);
+
         executor = Executors.newSingleThreadScheduledExecutor(r ->
         {
-            Thread thread = new Thread(r, "owo-mux-bridge");
+            Thread thread = new Thread(r, "consts-owo-bridge");
             thread.setDaemon(true);
             return thread;
         });
         mouseManager.registerMouseListener(interactionListener);
-        shutdownHook = new Thread(this::cleanupOnJvmShutdown, "owo-mux-bridge-shutdown");
+        shutdownHook = new Thread(this::cleanupOnJvmShutdown, "consts-owo-bridge-shutdown");
         try
         {
             Runtime.getRuntime().addShutdownHook(shutdownHook);
@@ -119,10 +165,61 @@ public class OwOMuxBridgePlugin extends Plugin
         }
     }
 
+    /** The sidebar panel: title + master switch over the settings, with a short description of OwO Mux underneath. */
+    static ConfigSidePanel sidePanel(ConfigManager configManager, ColorPickerManager colorPickerManager,
+        ConstsOwoBridgeConfig config, Plugin plugin)
+    {
+        ConfigSidePanel panel = new ConfigSidePanel(configManager, colorPickerManager, config, plugin, NAME,
+            DESCRIPTION, ConstsOwoBridgeConfig.ENABLE_BRIDGE_KEY);
+        panel.add(aboutOwOMuxPanel(), BorderLayout.SOUTH);
+        return panel;
+    }
+
+    static JPanel aboutOwOMuxPanel()
+    {
+        JPanel card = new JPanel(new BorderLayout(0, 6));
+        card.setBackground(ColorScheme.DARKER_GRAY_COLOR);
+        card.setBorder(new CompoundBorder(
+            new MatteBorder(1, 0, 0, 0, ColorScheme.MEDIUM_GRAY_COLOR),
+            new EmptyBorder(10, 10, 12, 10)));
+
+        JLabel heading = new JLabel(ABOUT_TITLE);
+        heading.setForeground(ColorScheme.BRAND_ORANGE);
+        heading.setFont(FontManager.getRunescapeBoldFont());
+        card.add(heading, BorderLayout.NORTH);
+
+        JLabel body = new JLabel("<html><body style='width: 175px'>" + ABOUT_BODY + "</body></html>");
+        body.setForeground(ColorScheme.LIGHT_GRAY_COLOR);
+        body.setFont(FontManager.getRunescapeSmallFont());
+        card.add(body, BorderLayout.CENTER);
+
+        return card;
+    }
+
+    static long nextReconnectDelaySeconds(int consecutiveDisconnects)
+    {
+        if (consecutiveDisconnects <= 0)
+        {
+            return RECONNECT_BASE_DELAY_SECONDS;
+        }
+        int shift = Math.min(consecutiveDisconnects, 4);
+        return Math.min(RECONNECT_MAX_DELAY_SECONDS, RECONNECT_BASE_DELAY_SECONDS << shift);
+    }
+
     @Override
     protected void shutDown()
     {
         started = false;
+        if (navButton != null)
+        {
+            clientToolbar.removeNavigation(navButton);
+            navButton = null;
+        }
+        if (configPanel != null)
+        {
+            eventBus.unregister(configPanel);
+            configPanel = null;
+        }
         mouseManager.unregisterMouseListener(interactionListener);
         removeShutdownHook();
         disconnectAndReleaseSession();
@@ -158,7 +255,7 @@ public class OwOMuxBridgePlugin extends Plugin
     @Subscribe
     public void onConfigChanged(ConfigChanged event)
     {
-        if (!OwOMuxBridgeConfig.GROUP.equals(event.getGroup()))
+        if (!ConstsOwoBridgeConfig.GROUP.equals(event.getGroup()))
         {
             return;
         }
@@ -170,10 +267,11 @@ public class OwOMuxBridgePlugin extends Plugin
         }
 
         String key = event.getKey();
-        if (OwOMuxBridgeConfig.ENABLE_BRIDGE_KEY.equals(key))
+        if (ConstsOwoBridgeConfig.ENABLE_BRIDGE_KEY.equals(key))
         {
             if (config.enableBridge())
             {
+                resetReconnectBackoff();
                 exec.execute(this::connectIfNeeded);
             }
             else
@@ -185,11 +283,11 @@ public class OwOMuxBridgePlugin extends Plugin
                 });
             }
         }
-        else if (OwOMuxBridgeConfig.MUTE_CHIMES_KEY.equals(key))
+        else if (ConstsOwoBridgeConfig.MUTE_CHIMES_KEY.equals(key))
         {
             syncChimeMute();
         }
-        else if (OwOMuxBridgeConfig.DOCK_TO_PANE_KEY.equals(key))
+        else if (ConstsOwoBridgeConfig.DOCK_TO_PANE_KEY.equals(key))
         {
             if (!config.dockToTerminalPane())
             {
@@ -204,10 +302,11 @@ public class OwOMuxBridgePlugin extends Plugin
                 }
             }
         }
-        else if (OwOMuxBridgeConfig.SESSION_TITLE_KEY.equals(key)
-            || OwOMuxBridgeConfig.SESSION_FOLDER_KEY.equals(key)
-            || OwOMuxBridgeConfig.OWO_MUX_BIN_KEY.equals(key))
+        else if (ConstsOwoBridgeConfig.SESSION_TITLE_KEY.equals(key)
+            || ConstsOwoBridgeConfig.SESSION_FOLDER_KEY.equals(key)
+            || ConstsOwoBridgeConfig.OWO_MUX_BIN_KEY.equals(key))
         {
+            resetReconnectBackoff();
             exec.execute(() ->
             {
                 disconnectAndReleaseSession();
@@ -224,6 +323,14 @@ public class OwOMuxBridgePlugin extends Plugin
         return activeSessionId > 0L && activeBin != null;
     }
 
+    private void resetReconnectBackoff()
+    {
+        synchronized (bridgeLock)
+        {
+            consecutiveDisconnects = 0;
+        }
+    }
+
     private void connectIfNeeded()
     {
         if (!started || !config.enableBridge() || isConnected())
@@ -234,7 +341,7 @@ public class OwOMuxBridgePlugin extends Plugin
         Optional<Path> binOpt = muxClient.resolveBinary(config.owoMuxBin());
         if (!binOpt.isPresent())
         {
-            log.debug("owo-mux binary not found; retrying in {}s", RECONNECT_DELAY_SECONDS);
+            log.debug("owo-mux binary not found; scheduling reconnect");
             scheduleReconnect();
             return;
         }
@@ -246,7 +353,7 @@ public class OwOMuxBridgePlugin extends Plugin
             bin, config.sessionTitle(), config.sessionFolder(), pid, adoptSessionId);
         if (!sessionIdOpt.isPresent())
         {
-            log.debug("OwO Mux not reachable; retrying in {}s", RECONNECT_DELAY_SECONDS);
+            log.debug("OwO Mux not reachable; scheduling reconnect");
             scheduleReconnect();
             return;
         }
@@ -267,6 +374,7 @@ public class OwOMuxBridgePlugin extends Plugin
             return;
         }
 
+        boolean logAtInfo;
         synchronized (bridgeLock)
         {
             if (!started || !config.enableBridge())
@@ -280,13 +388,22 @@ public class OwOMuxBridgePlugin extends Plugin
             activeSessionId = sessionId;
             stageWatcher = watcher;
             deduplicator.reset();
+            logAtInfo = (lastLoggedSessionId != sessionId);
+            lastLoggedSessionId = sessionId;
         }
 
         // Start reading only after session state is published so immediate snapshots or EOF are never missed.
         watcher.start();
         syncChimeMute();
         syncStatusNow();
-        log.info("Connected to OwO Mux as session {}", sessionId);
+        if (logAtInfo)
+        {
+            log.info("Connected to OwO Mux as session {}", sessionId);
+        }
+        else
+        {
+            log.debug("Reconnected to OwO Mux as session {}", sessionId);
+        }
     }
 
     private void onStageSnapshot(long expectedSessionId, StageDockController.StageSnapshot snapshot)
@@ -295,6 +412,7 @@ public class OwOMuxBridgePlugin extends Plugin
         {
             return;
         }
+        resetReconnectBackoff();
         lastSnapshot = snapshot;
         applyDockAction(StageDockController.decide(snapshot, config.dockToTerminalPane()));
     }
@@ -319,6 +437,7 @@ public class OwOMuxBridgePlugin extends Plugin
                 return;
             }
             disconnected = true;
+            consecutiveDisconnects++;
             closeWatcherLocked();
             activeSessionId = -1L;
             activeBin = null;
@@ -349,6 +468,8 @@ public class OwOMuxBridgePlugin extends Plugin
             sessionIdToRelease = activeSessionId;
             activeBin = null;
             activeSessionId = -1L;
+            lastLoggedSessionId = -1L;
+            consecutiveDisconnects = 0;
             lastSnapshot = null;
             deduplicator.reset();
         }
@@ -392,7 +513,8 @@ public class OwOMuxBridgePlugin extends Plugin
             {
                 return;
             }
-            reconnectFuture = exec.schedule(this::connectIfNeeded, RECONNECT_DELAY_SECONDS, TimeUnit.SECONDS);
+            long delaySeconds = nextReconnectDelaySeconds(consecutiveDisconnects);
+            reconnectFuture = exec.schedule(this::connectIfNeeded, delaySeconds, TimeUnit.SECONDS);
         }
     }
 

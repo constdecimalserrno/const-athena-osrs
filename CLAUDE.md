@@ -1,6 +1,6 @@
 # const-athena-osrs
 
-RuneLite plugins for Old School RuneScape, published under the pseudonym `constdecimalserrno`: consts-EXP in `consts-exp/`, consts-Destination in `consts-destination/`, consts-Leaderboard in `consts-leaderboard/`, consts-Models in `consts-models/` and consts-World in `consts-world/`.
+RuneLite plugins for Old School RuneScape, published under the pseudonym `constdecimalserrno`: consts-EXP in `consts-exp/`, consts-Destination in `consts-destination/`, consts-Leaderboard in `consts-leaderboard/`, consts-Models in `consts-models/`, consts-World in `consts-world/` and consts-OwO-Bridge in `consts-owo-bridge/`.
 
 ## Rules
 
