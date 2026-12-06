@@ -1,4 +1,4 @@
-package com.osrs.owomux;
+package com.constsowobridge;
 
 import java.util.Objects;
 import net.runelite.api.GameState;

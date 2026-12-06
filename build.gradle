@@ -55,12 +55,10 @@ dependencies {
     implementation project(':consts-leaderboard')
     implementation project(':consts-world')
     implementation project(':consts-models')
-
-    compileOnly "net.runelite:client:${runeLiteVersion}"
+    implementation project(':consts-owo-bridge')
 
     testImplementation "net.runelite:client:${runeLiteVersion}"
     testImplementation "net.runelite:jshell:${runeLiteVersion}"
-    testImplementation 'junit:junit:4.13.2'
 }
 
 tasks.named('test') {

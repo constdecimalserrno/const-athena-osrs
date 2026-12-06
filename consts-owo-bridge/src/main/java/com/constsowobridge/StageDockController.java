@@ -1,4 +1,4 @@
-package com.osrs.owomux;
+package com.constsowobridge;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;

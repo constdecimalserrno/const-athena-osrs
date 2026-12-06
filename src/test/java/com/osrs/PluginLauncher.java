@@ -4,8 +4,8 @@ import com.constsdestination.ConstsDestinationPlugin;
 import com.constsexp.ConstsExpPlugin;
 import com.constsleaderboard.ConstsLeaderboardPlugin;
 import com.constsmodels.ConstsModelsPlugin;
+import com.constsowobridge.ConstsOwoBridgePlugin;
 import com.constsworld.ConstsWorldPlugin;
-import com.osrs.owomux.OwOMuxBridgePlugin;
 import net.runelite.client.RuneLite;
 import net.runelite.client.externalplugins.ExternalPluginManager;
 
@@ -19,7 +19,7 @@ public class PluginLauncher
             ConstsLeaderboardPlugin.class,
             ConstsWorldPlugin.class,
             ConstsModelsPlugin.class,
-            OwOMuxBridgePlugin.class
+            ConstsOwoBridgePlugin.class
         );
         RuneLite.main(args);
     }
