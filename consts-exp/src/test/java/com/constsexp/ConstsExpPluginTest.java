@@ -400,6 +400,26 @@ public class ConstsExpPluginTest
     }
 
     @Test
+    public void repeatingAnimationShouldPauseIdleClockWhenHeldByPresetOrConfig() throws Exception
+    {
+        when(config.preset()).thenReturn(Preset.WOODCUTTING);
+        when(player.getAnimation()).thenReturn(867); // chopping
+        setField("lastPlayerAnimation", 867);
+        setField("lastActivityMillis", System.currentTimeMillis() - 30_000L);
+
+        invokePrivate("updateActivityFromHybridSignals");
+        assertTrue("repeating animation under a preset keeps the idle clock paused",
+            plugin.getIdleDurationMillis() < 2_000L);
+
+        when(config.preset()).thenReturn(Preset.CUSTOM);
+        when(config.idleRequireNoAnimation()).thenReturn(false);
+        setField("lastActivityMillis", System.currentTimeMillis() - 30_000L);
+        invokePrivate("updateActivityFromHybridSignals");
+        assertTrue("Custom with Suppress While Animating off lets the idle clock run on a repeating animation",
+            plugin.getIdleDurationMillis() >= 25_000L);
+    }
+
+    @Test
     public void logoutShouldWarnOnTheClockThePanelReads() throws Exception
     {
         // Warn After at 30 minutes, past the 25-minute logout.
