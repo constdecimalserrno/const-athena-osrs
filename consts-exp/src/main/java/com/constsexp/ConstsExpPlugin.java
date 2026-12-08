@@ -995,9 +995,11 @@ public class ConstsExpPlugin extends Plugin
 
         playerMovingThisTick = moved;
 
-        // A repeating animation (e.g. woodcutting) only counts once; XP drops cover the rest.
+        // Pause the idle timer while animating whenever the active preset/config holds Idle on animation;
+        // otherwise a repeating animation only counts once on start and XP drops cover the rest.
         int currentAnimation = localPlayer.getAnimation();
-        if (currentAnimation != -1 && currentAnimation != lastPlayerAnimation)
+        if (currentAnimation != -1
+            && (currentPreset().holdsIdleWhileAnimating(config) || currentAnimation != lastPlayerAnimation))
         {
             active = true;
         }
