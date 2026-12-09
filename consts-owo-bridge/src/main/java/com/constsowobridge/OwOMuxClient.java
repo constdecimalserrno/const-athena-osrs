@@ -6,7 +6,6 @@ import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 import java.io.BufferedReader;
 import java.io.Closeable;
-import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
@@ -14,20 +13,17 @@ import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Process IPC client for `owo-mux ctl` (external app registration/adoption, status updates, zero-polling watch-stage
- * stream, and session release/close). All failures are caught and logged so RuneLite keeps running smoothly when OwO
- * Mux is absent.
+ * Direct JSON-RPC 2.0 Unix domain socket client for OwO Mux's {@code control.sock} ({@code ctl/call} and streaming
+ * {@code ctl/watch_stage}). All failures are caught and logged so RuneLite keeps running smoothly when OwO Mux is
+ * absent.
  */
 public final class OwOMuxClient
 {
@@ -38,72 +34,73 @@ public final class OwOMuxClient
     private static final String APP_NAME = "RuneLite";
     private static final long COMMAND_TIMEOUT_MS = 3_000L;
     private static final long CLOSE_TIMEOUT_MS = 2_000L;
-    private static final long STOP_WAIT_MS = 250L;
 
     @FunctionalInterface
-    interface CommandRunner
+    interface RpcTransport
     {
-        Optional<String> run(List<String> args, long timeoutMs);
+        Optional<String> sendRequest(Path socketPath, String requestLine, long timeoutMs);
     }
 
-    private final CommandRunner commandRunner;
+    @FunctionalInterface
+    interface WatchStageFactory
+    {
+        StageWatcher create(Path socketPath, long sessionId,
+            Consumer<StageDockController.StageSnapshot> onSnapshot, Consumer<Boolean> onDisconnect) throws IOException;
+    }
+
+    private final RpcTransport rpcTransport;
+    private final WatchStageFactory watchStageFactory;
 
     public OwOMuxClient()
     {
-        this.commandRunner = OwOMuxClient::runProcess;
+        this(OwOMuxClient::sendSocketRequest, OwOMuxClient::openSocketWatchStage);
     }
 
-    OwOMuxClient(CommandRunner commandRunner)
+    OwOMuxClient(RpcTransport rpcTransport)
     {
-        this.commandRunner = commandRunner;
+        this(rpcTransport, OwOMuxClient::openSocketWatchStage);
     }
 
-    public Optional<Path> resolveBinary(String overridePath)
+    OwOMuxClient(RpcTransport rpcTransport, WatchStageFactory watchStageFactory)
     {
-        return resolveBinary(overridePath, System.getenv("PATH"), System.getProperty("user.home", ""));
+        this.rpcTransport = rpcTransport;
+        this.watchStageFactory = watchStageFactory;
     }
 
-    static Optional<Path> resolveBinary(String overridePath, String pathEnv, String userHome)
+    public Optional<Path> resolveSocket(String overridePath)
+    {
+        return resolveSocket(overridePath, System.getProperty("user.home", ""));
+    }
+
+    static Optional<Path> resolveSocket(String overridePath, String userHome)
     {
         String trimmedOverride = overridePath != null ? overridePath.trim() : "";
         if (!trimmedOverride.isEmpty())
         {
-            return executablePath(trimmedOverride);
-        }
-
-        if (pathEnv != null && !pathEnv.isEmpty())
-        {
-            for (String dir : pathEnv.split(File.pathSeparator))
+            Optional<Path> override = tryPath(trimmedOverride);
+            if (override.isPresent())
             {
-                if (dir == null || dir.trim().isEmpty())
+                Path candidate = override.get();
+                // Keep backward compatibility if a user still has an executable owo-mux binary path saved in config.
+                boolean looksLikeLegacyBinary = !trimmedOverride.endsWith(".sock")
+                    && Files.isRegularFile(candidate) && Files.isExecutable(candidate);
+                if (!looksLikeLegacyBinary)
                 {
-                    continue;
+                    return isUsableSocketPath(candidate) ? Optional.of(candidate) : Optional.empty();
                 }
-                Optional<Path> candidate = executablePath(dir.trim(), "owo-mux");
-                if (candidate.isPresent())
-                {
-                    return candidate;
-                }
+            }
+            else
+            {
+                return Optional.empty();
             }
         }
 
-        List<Path> fallbacks = new ArrayList<>();
-        fallbacks.add(Paths.get("/opt/homebrew/bin/owo-mux"));
-        if (userHome != null && !userHome.trim().isEmpty())
+        if (userHome == null || userHome.trim().isEmpty())
         {
-            fallbacks.add(Paths.get(userHome.trim(), ".cargo", "bin", "owo-mux"));
-            fallbacks.add(Paths.get(userHome.trim(), ".local", "bin", "owo-mux"));
+            return Optional.empty();
         }
-        fallbacks.add(Paths.get("/Applications/OwO Mux.app/Contents/MacOS/owo-mux"));
-
-        for (Path candidate : fallbacks)
-        {
-            if (isExecutableFile(candidate))
-            {
-                return Optional.of(candidate);
-            }
-        }
-        return Optional.empty();
+        Path defaultSocket = Paths.get(userHome.trim(), "Library", "Application Support", "owo", "mux", "control.sock");
+        return isUsableSocketPath(defaultSocket) ? Optional.of(defaultSocket) : Optional.empty();
     }
 
     static Long parseAdoptSessionId(String raw)
@@ -128,204 +125,284 @@ public final class OwOMuxClient
         }
     }
 
-    static List<String> buildRegisterArgs(String binPath, String title, String folder, long pid, Long adoptSessionId)
+    static String buildRegisterRequest(String title, String folder, long pid, Long adoptSessionId, String windowKey)
     {
         String resolvedTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : DEFAULT_TITLE;
-        List<String> args = new ArrayList<>();
-        args.add(binPath);
-        args.add("ctl");
-        args.add("session");
-        args.add("register-app");
-        args.add("--title");
-        args.add(resolvedTitle);
-        args.add("--app-name");
-        args.add(APP_NAME);
-        args.add("--pid");
-        args.add(Long.toString(pid));
+        JsonObject args = new JsonObject();
+        args.addProperty("title", resolvedTitle);
+        args.addProperty("app_name", APP_NAME);
+        args.addProperty("pid", pid);
+        if (windowKey != null && !windowKey.trim().isEmpty())
+        {
+            args.addProperty("window_key", windowKey.trim());
+        }
         if (folder != null && !folder.trim().isEmpty())
         {
-            args.add("--folder");
-            args.add(folder.trim());
+            args.addProperty("folder", folder.trim());
         }
         if (adoptSessionId != null && adoptSessionId > 0L)
         {
-            args.add("--adopt-session");
-            args.add(Long.toString(adoptSessionId));
+            args.addProperty("adopt_session_id", adoptSessionId);
         }
-        return args;
+        return buildCtlCallRequest("register_external_app_session", args);
     }
 
-    static List<String> buildSetStatusArgs(String binPath, long sessionId, String status, String subtitle)
+    static String buildSetStatusRequest(long sessionId, String status, String subtitle)
     {
-        List<String> args = new ArrayList<>();
-        args.add(binPath);
-        args.add("ctl");
-        args.add("session");
-        args.add("set-status");
-        args.add("--id");
-        args.add(Long.toString(sessionId));
-        args.add("--status");
-        args.add(status);
+        JsonObject args = new JsonObject();
+        args.addProperty("session_id", sessionId);
+        args.addProperty("status", status);
         if (subtitle != null && !subtitle.trim().isEmpty())
         {
-            args.add("--subtitle");
-            args.add(subtitle.trim());
+            args.addProperty("subtitle", subtitle.trim());
         }
-        return args;
+        return buildCtlCallRequest("set_session_status", args);
     }
 
-    static List<String> buildWatchStageArgs(String binPath, long sessionId)
+    static String buildFocusSessionRequest(long sessionId, boolean activate)
     {
-        return List.of(binPath, "ctl", "session", "watch-stage", "--id", Long.toString(sessionId));
+        JsonObject args = new JsonObject();
+        args.addProperty("session_id", sessionId);
+        args.addProperty("activate", activate);
+        return buildCtlCallRequest("focus_session", args);
     }
 
-    static List<String> buildReleaseAppArgs(String binPath, long sessionId)
+    static String buildReleaseAppRequest(long sessionId)
     {
-        return List.of(binPath, "ctl", "session", "release-app", "--id", Long.toString(sessionId));
+        JsonObject args = new JsonObject();
+        args.addProperty("session_id", sessionId);
+        return buildCtlCallRequest("release_external_app_session", args);
     }
 
-    static List<String> buildCloseArgs(String binPath, long sessionId)
+    static String buildCloseSessionRequest(long sessionId)
     {
-        return List.of(binPath, "ctl", "sessions", "close", Long.toString(sessionId));
+        JsonObject args = new JsonObject();
+        args.addProperty("session_id", sessionId);
+        return buildCtlCallRequest("close_session", args);
     }
 
-    static OptionalLong parseSessionId(String stdout)
+    static String buildWatchStageRequest(long sessionId)
     {
-        if (stdout == null || stdout.trim().isEmpty())
+        JsonObject params = new JsonObject();
+        params.addProperty("session_id", sessionId);
+
+        JsonObject req = new JsonObject();
+        req.addProperty("jsonrpc", "2.0");
+        req.addProperty("id", 1);
+        req.addProperty("method", "ctl/watch_stage");
+        req.add("params", params);
+        return req.toString();
+    }
+
+    private static String buildCtlCallRequest(String toolName, JsonObject arguments)
+    {
+        JsonObject params = new JsonObject();
+        params.addProperty("name", toolName);
+        params.add("arguments", arguments);
+
+        JsonObject req = new JsonObject();
+        req.addProperty("jsonrpc", "2.0");
+        req.addProperty("id", 1);
+        req.addProperty("method", "ctl/call");
+        req.add("params", params);
+        return req.toString();
+    }
+
+    static OptionalLong parseSessionId(String jsonLine)
+    {
+        Optional<JsonObject> parsed = parseJsonObject(jsonLine);
+        if (!parsed.isPresent())
         {
             return OptionalLong.empty();
         }
-        try
-        {
-            JsonElement parsed = new JsonParser().parse(stdout.trim());
-            if (parsed == null || !parsed.isJsonObject())
-            {
-                return OptionalLong.empty();
-            }
-            JsonObject obj = parsed.getAsJsonObject();
-            OptionalLong direct = extractPositiveLong(obj.get("session_id"));
-            if (direct.isPresent())
-            {
-                return direct;
-            }
-            JsonElement data = obj.get("data");
-            if (data != null && data.isJsonObject())
-            {
-                return extractPositiveLong(data.getAsJsonObject().get("session_id"));
-            }
-            return OptionalLong.empty();
-        }
-        catch (JsonParseException | IllegalStateException | UnsupportedOperationException ex)
+        JsonObject obj = parsed.get();
+        if (hasJsonRpcError(obj))
         {
             return OptionalLong.empty();
         }
-    }
-
-    public OptionalLong registerApp(Path bin, String title, String folder, long pid, Long adoptSessionId)
-    {
-        Optional<String> output = commandRunner.run(
-            buildRegisterArgs(bin.toString(), title, folder, pid, adoptSessionId), COMMAND_TIMEOUT_MS);
-        return output.map(OwOMuxClient::parseSessionId).orElseGet(OptionalLong::empty);
-    }
-
-    public boolean setStatus(Path bin, long sessionId, String status, String subtitle)
-    {
-        return commandRunner.run(buildSetStatusArgs(bin.toString(), sessionId, status, subtitle), COMMAND_TIMEOUT_MS)
-            .isPresent();
-    }
-
-    public void releaseApp(Path bin, long sessionId)
-    {
-        Optional<String> released = commandRunner.run(buildReleaseAppArgs(bin.toString(), sessionId), CLOSE_TIMEOUT_MS);
-        if (!released.isPresent())
+        JsonElement result = obj.get("result");
+        if (result != null && result.isJsonObject())
         {
-            closeSession(bin, sessionId);
+            return extractPositiveLong(result.getAsJsonObject().get("session_id"));
+        }
+        return OptionalLong.empty();
+    }
+
+    static boolean isSuccessResponse(String jsonLine)
+    {
+        Optional<JsonObject> parsed = parseJsonObject(jsonLine);
+        if (!parsed.isPresent())
+        {
+            return false;
+        }
+        JsonObject obj = parsed.get();
+        return !hasJsonRpcError(obj) && obj.has("result");
+    }
+
+    public OptionalLong registerApp(Path socketPath, String title, String folder, long pid, Long adoptSessionId)
+    {
+        return registerApp(socketPath, title, folder, pid, adoptSessionId, null);
+    }
+
+    public OptionalLong registerApp(Path socketPath, String title, String folder, long pid,
+        Long adoptSessionId, String windowKey)
+    {
+        String request = buildRegisterRequest(title, folder, pid, adoptSessionId, windowKey);
+        Optional<String> response = rpcTransport.sendRequest(socketPath, request, COMMAND_TIMEOUT_MS);
+        return response.map(OwOMuxClient::parseSessionId).orElseGet(OptionalLong::empty);
+    }
+
+    public boolean setStatus(Path socketPath, long sessionId, String status, String subtitle)
+    {
+        String request = buildSetStatusRequest(sessionId, status, subtitle);
+        return rpcTransport.sendRequest(socketPath, request, COMMAND_TIMEOUT_MS)
+            .map(OwOMuxClient::isSuccessResponse)
+            .orElse(false);
+    }
+
+    public boolean focusSession(Path socketPath, long sessionId, boolean activate)
+    {
+        String request = buildFocusSessionRequest(sessionId, activate);
+        return rpcTransport.sendRequest(socketPath, request, COMMAND_TIMEOUT_MS)
+            .map(OwOMuxClient::isSuccessResponse)
+            .orElse(false);
+    }
+
+    public void releaseApp(Path socketPath, long sessionId)
+    {
+        boolean released = rpcTransport.sendRequest(socketPath, buildReleaseAppRequest(sessionId), CLOSE_TIMEOUT_MS)
+            .map(OwOMuxClient::isSuccessResponse)
+            .orElse(false);
+        if (!released)
+        {
+            closeSession(socketPath, sessionId);
         }
     }
 
-    public void closeSession(Path bin, long sessionId)
+    public void closeSession(Path socketPath, long sessionId)
     {
-        commandRunner.run(buildCloseArgs(bin.toString(), sessionId), CLOSE_TIMEOUT_MS);
+        rpcTransport.sendRequest(socketPath, buildCloseSessionRequest(sessionId), CLOSE_TIMEOUT_MS);
     }
 
-    public StageWatcher createWatchStage(Path bin, long sessionId,
+    public StageWatcher createWatchStage(Path socketPath, long sessionId,
         Consumer<StageDockController.StageSnapshot> onSnapshot, Runnable onDisconnect) throws IOException
     {
-        ProcessBuilder builder = new ProcessBuilder(buildWatchStageArgs(bin.toString(), sessionId));
-        Process process = builder.start();
-        return new StageWatcher(process, onSnapshot, onDisconnect);
+        return createWatchStage(socketPath, sessionId, onSnapshot, cleanEof -> onDisconnect.run());
     }
 
-    static StageWatcher createWatchStageForProcess(Process process,
+    public StageWatcher createWatchStage(Path socketPath, long sessionId,
+        Consumer<StageDockController.StageSnapshot> onSnapshot, Consumer<Boolean> onDisconnect) throws IOException
+    {
+        return watchStageFactory.create(socketPath, sessionId, onSnapshot, onDisconnect);
+    }
+
+    static StageWatcher createWatchStageForStream(BufferedReader reader, Closeable closeable,
         Consumer<StageDockController.StageSnapshot> onSnapshot, Runnable onDisconnect)
     {
-        return new StageWatcher(process, onSnapshot, onDisconnect);
+        return createWatchStageForStream(reader, closeable, onSnapshot, cleanEof -> onDisconnect.run());
     }
 
-    private static Optional<String> runProcess(List<String> args, long timeoutMs)
+    static StageWatcher createWatchStageForStream(BufferedReader reader, Closeable closeable,
+        Consumer<StageDockController.StageSnapshot> onSnapshot, Consumer<Boolean> onDisconnect)
     {
-        Process process = null;
+        return new StageWatcher(reader, closeable, null, onSnapshot, onDisconnect);
+    }
+
+    private static StageWatcher openSocketWatchStage(Path socketPath, long sessionId,
+        Consumer<StageDockController.StageSnapshot> onSnapshot, Consumer<Boolean> onDisconnect) throws IOException
+    {
+        UnixDomainSocket socket = UnixDomainSocket.connect(socketPath, COMMAND_TIMEOUT_MS);
         try
         {
-            ProcessBuilder builder = new ProcessBuilder(args);
-            builder.redirectError(ProcessBuilder.Redirect.DISCARD);
-            process = builder.start();
-            boolean exited = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
-            if (!exited)
-            {
-                process.destroyForcibly();
-                log.debug("owo-mux command timed out after {}ms: {}", timeoutMs, args);
-                return Optional.empty();
-            }
-            String stdout = readAll(process);
-            if (process.exitValue() != 0)
-            {
-                log.debug("owo-mux command exited {} ({})", process.exitValue(), args);
-                return Optional.empty();
-            }
-            return Optional.of(stdout);
-        }
-        catch (InterruptedException ex)
-        {
-            Thread.currentThread().interrupt();
-            if (process != null)
-            {
-                process.destroyForcibly();
-            }
-            return Optional.empty();
+            String requestLine = buildWatchStageRequest(sessionId) + "\n";
+            socket.writeAll(requestLine.getBytes(StandardCharsets.UTF_8));
+            BufferedReader reader = new BufferedReader(
+                new InputStreamReader(socket.inputStream(), StandardCharsets.UTF_8));
+            return new StageWatcher(reader, socket, () -> clearReadTimeout(socket), onSnapshot, onDisconnect);
         }
         catch (IOException ex)
         {
-            log.debug("owo-mux command failed ({}): {}", args, ex.getMessage());
+            socket.close();
+            throw ex;
+        }
+    }
+
+    private static void clearReadTimeout(UnixDomainSocket socket)
+    {
+        try
+        {
+            socket.setReadTimeout(0L);
+        }
+        catch (IOException ex)
+        {
+            log.debug("Failed to clear watch-stage read timeout: {}", ex.getMessage());
+        }
+    }
+
+    private static Optional<String> sendSocketRequest(Path socketPath, String requestLine, long timeoutMs)
+    {
+        try (UnixDomainSocket socket = UnixDomainSocket.connect(socketPath, timeoutMs))
+        {
+            socket.writeAll((requestLine + "\n").getBytes(StandardCharsets.UTF_8));
+            try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(socket.inputStream(), StandardCharsets.UTF_8)))
+            {
+                String responseLine = reader.readLine();
+                if (responseLine == null || responseLine.trim().isEmpty())
+                {
+                    return Optional.empty();
+                }
+                if (isJsonRpcErrorLine(responseLine))
+                {
+                    log.debug("OwO Mux RPC returned error: {}", responseLine);
+                }
+                return Optional.of(responseLine);
+            }
+        }
+        catch (IOException ex)
+        {
+            log.debug("OwO Mux socket request failed ({}): {}", socketPath, ex.getMessage());
             return Optional.empty();
         }
     }
 
-    private static String readAll(Process process) throws IOException
+    private static Optional<JsonObject> parseJsonObject(String jsonLine)
     {
-        StringBuilder sb = new StringBuilder();
-        try (BufferedReader reader = new BufferedReader(
-            new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8)))
+        if (jsonLine == null || jsonLine.trim().isEmpty())
         {
-            String line;
-            while ((line = reader.readLine()) != null)
-            {
-                if (sb.length() > 0)
-                {
-                    sb.append('\n');
-                }
-                sb.append(line);
-            }
+            return Optional.empty();
         }
-        return sb.toString();
+        try
+        {
+            JsonElement parsed = new JsonParser().parse(jsonLine.trim());
+            if (parsed == null || !parsed.isJsonObject())
+            {
+                return Optional.empty();
+            }
+            return Optional.of(parsed.getAsJsonObject());
+        }
+        catch (JsonParseException | IllegalStateException | UnsupportedOperationException ex)
+        {
+            return Optional.empty();
+        }
     }
 
-    private static Optional<Path> executablePath(String first, String... more)
+    private static boolean hasJsonRpcError(JsonObject obj)
+    {
+        JsonElement err = obj.get("error");
+        return err != null && !err.isJsonNull();
+    }
+
+    private static boolean isJsonRpcErrorLine(String line)
+    {
+        return parseJsonObject(line).map(OwOMuxClient::hasJsonRpcError).orElse(false);
+    }
+
+    private static Optional<Path> tryPath(String raw)
     {
         try
         {
-            Path path = Paths.get(first, more);
-            return isExecutableFile(path) ? Optional.of(path) : Optional.empty();
+            return Optional.of(Paths.get(raw));
         }
         catch (InvalidPathException ex)
         {
@@ -333,9 +410,9 @@ public final class OwOMuxClient
         }
     }
 
-    private static boolean isExecutableFile(Path path)
+    private static boolean isUsableSocketPath(Path path)
     {
-        return path != null && Files.isRegularFile(path) && Files.isExecutable(path);
+        return path != null && Files.exists(path) && !Files.isDirectory(path);
     }
 
     private static OptionalLong extractPositiveLong(JsonElement element)
@@ -357,16 +434,20 @@ public final class OwOMuxClient
 
     public static final class StageWatcher implements Closeable
     {
-        private final Process process;
+        private final BufferedReader reader;
+        private final Closeable closeable;
+        private final Runnable onFirstLine;
         private final Consumer<StageDockController.StageSnapshot> onSnapshot;
-        private final Runnable onDisconnect;
+        private final Consumer<Boolean> onDisconnect;
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private final Thread readerThread;
 
-        private StageWatcher(Process process, Consumer<StageDockController.StageSnapshot> onSnapshot,
-            Runnable onDisconnect)
+        private StageWatcher(BufferedReader reader, Closeable closeable, Runnable onFirstLine,
+            Consumer<StageDockController.StageSnapshot> onSnapshot, Consumer<Boolean> onDisconnect)
         {
-            this.process = process;
+            this.reader = reader;
+            this.closeable = closeable;
+            this.onFirstLine = onFirstLine;
             this.onSnapshot = onSnapshot;
             this.onDisconnect = onDisconnect;
             this.readerThread = new Thread(this::readLoop, "owo-mux-watch-stage");
@@ -380,59 +461,44 @@ public final class OwOMuxClient
 
         private void readLoop()
         {
-            try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8)))
+            boolean firstLine = true;
+            boolean cleanEof = false;
+            try
             {
                 String line;
                 while (!closed.get() && (line = reader.readLine()) != null)
                 {
+                    if (firstLine)
+                    {
+                        firstLine = false;
+                        if (isJsonRpcErrorLine(line))
+                        {
+                            log.debug("OwO Mux watch-stage rejected: {}", line);
+                            return;
+                        }
+                        if (onFirstLine != null)
+                        {
+                            onFirstLine.run();
+                        }
+                    }
                     StageDockController.parseJson(line).ifPresent(onSnapshot);
                 }
+                cleanEof = !closed.get();
             }
             catch (IOException ex)
             {
                 if (!closed.get())
                 {
-                    log.debug("owo-mux watch-stage stream ended: {}", ex.getMessage());
+                    log.debug("OwO Mux watch-stage stream ended: {}", ex.getMessage());
                 }
             }
             finally
             {
-                String stderrLine = readFirstStderrLine();
-                terminateProcess();
+                closeQuietly();
                 if (!closed.get())
                 {
-                    if (stderrLine != null && !stderrLine.isEmpty())
-                    {
-                        log.debug("owo-mux watch-stage disconnected: {}", stderrLine);
-                    }
-                    onDisconnect.run();
+                    onDisconnect.accept(cleanEof);
                 }
-            }
-        }
-
-        private String readFirstStderrLine()
-        {
-            if (process.getErrorStream() == null)
-            {
-                return null;
-            }
-            try
-            {
-                if (process.getErrorStream().available() <= 0 && process.isAlive())
-                {
-                    return null;
-                }
-                try (BufferedReader err = new BufferedReader(
-                    new InputStreamReader(process.getErrorStream(), StandardCharsets.UTF_8)))
-                {
-                    String line = err.readLine();
-                    return line != null ? line.trim() : null;
-                }
-            }
-            catch (IOException ignored)
-            {
-                return null;
             }
         }
 
@@ -441,28 +507,19 @@ public final class OwOMuxClient
         {
             if (closed.compareAndSet(false, true))
             {
-                terminateProcess();
+                closeQuietly();
             }
         }
 
-        private void terminateProcess()
+        private void closeQuietly()
         {
-            if (!process.isAlive())
-            {
-                return;
-            }
-            process.destroy();
             try
             {
-                if (!process.waitFor(STOP_WAIT_MS, TimeUnit.MILLISECONDS))
-                {
-                    process.destroyForcibly();
-                }
+                closeable.close();
             }
-            catch (InterruptedException ex)
+            catch (IOException ignored)
             {
-                Thread.currentThread().interrupt();
-                process.destroyForcibly();
+                // Best-effort close on disconnect/teardown.
             }
         }
     }

@@ -73,7 +73,7 @@ public interface ConstsOwoBridgeConfig extends Config
     @ConfigItem(
         keyName = OWO_MUX_BIN_KEY,
         name = "owo-mux Binary Path",
-        description = "Optional path override to the owo-mux binary. Leave blank to auto-discover on PATH or standard install locations.",
+        description = "Optional path override to the OwO Mux control.sock socket. Leave blank to auto-discover ~/Library/Application Support/owo/mux/control.sock.",
         position = 5
     )
     default String owoMuxBin()
