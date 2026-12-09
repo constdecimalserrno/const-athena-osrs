@@ -231,9 +231,23 @@ public class ConstsExpPluginTest
         plugin.onGameTick(new GameTick());
         assertEquals("0: never", List.of(Skill.MINING), plugin.getXpRates().skills());
 
-        when(config.xpDropAfterMinutes()).thenReturn(60);
+        when(config.xpDropAfterMinutes()).thenReturn(30);
         plugin.onGameTick(new GameTick());
         assertTrue(plugin.getXpRates().skills().isEmpty());
+    }
+
+    @Test
+    public void xpDropAfterDefaultsToThirtyMinutes()
+    {
+        ConstsExpConfig defaults = new ConstsExpConfig() {};
+        assertEquals(30, defaults.xpDropAfterMinutes());
+
+        long now = System.currentTimeMillis();
+        plugin.getXpRates().gain(Skill.MINING, 35, now - 31 * 60_000L);
+        plugin.getXpRates().gain(Skill.FISHING, 35, now - 29 * 60_000L);
+        when(config.xpDropAfterMinutes()).thenReturn(defaults.xpDropAfterMinutes());
+        plugin.onGameTick(new GameTick());
+        assertEquals(List.of(Skill.FISHING), plugin.getXpRates().skills());
     }
 
     // Tick pendulum
