@@ -4,7 +4,15 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeTrue;
 
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import java.io.BufferedReader;
+import java.io.PipedReader;
+import java.io.PipedWriter;
+import java.io.StringReader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -20,15 +28,19 @@ import org.junit.Test;
 public class OwOMuxClientTest
 {
     @Test
-    public void parseSessionIdHandlesTopLevelAndNestedShapes()
+    public void parseSessionIdHandlesJsonRpcResultTopLevelAndNestedShapes()
     {
-        assertEquals(OptionalLong.of(19L), OwOMuxClient.parseSessionId("{\"session_id\":19}"));
-        assertEquals(OptionalLong.of(19L), OwOMuxClient.parseSessionId("{\"session_id\":19,\"adopted\":true}"));
-        assertEquals(OptionalLong.of(42L), OwOMuxClient.parseSessionId("{\"session_id\":\"42\"}"));
-        assertEquals(OptionalLong.of(7L), OwOMuxClient.parseSessionId("{\"data\":{\"session_id\":7}}"));
+        assertEquals(OptionalLong.of(19L),
+            OwOMuxClient.parseSessionId("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"session_id\":19}}"));
+        assertEquals(OptionalLong.of(19L),
+            OwOMuxClient.parseSessionId("{\"session_id\":19,\"adopted\":true}"));
+        assertEquals(OptionalLong.of(42L),
+            OwOMuxClient.parseSessionId("{\"session_id\":\"42\"}"));
+        assertEquals(OptionalLong.of(7L),
+            OwOMuxClient.parseSessionId("{\"data\":{\"session_id\":7}}"));
         assertFalse(OwOMuxClient.parseSessionId("").isPresent());
         assertFalse(OwOMuxClient.parseSessionId("not-json").isPresent());
-        assertFalse(OwOMuxClient.parseSessionId("{\"error\":{\"code\":\"offline\"}}").isPresent());
+        assertFalse(OwOMuxClient.parseSessionId("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"denied\"}}").isPresent());
         assertFalse(OwOMuxClient.parseSessionId("{\"session_id\":0}").isPresent());
     }
 
@@ -47,145 +59,133 @@ public class OwOMuxClientTest
     }
 
     @Test
-    public void buildRegisterArgsIncludesOptionalFolderAndAdoptSessionOnlyWhenPresent()
+    public void buildRegisterRequestIncludesOptionalWindowKeyFolderAndAdoptOnlyWhenPresent()
     {
-        List<String> withoutOptionals = OwOMuxClient.buildRegisterArgs("/bin/owo-mux", "OSRS", "", 1234L, null);
-        assertEquals(List.of(
-            "/bin/owo-mux", "ctl", "session", "register-app",
-            "--title", "OSRS",
-            "--app-name", "RuneLite",
-            "--pid", "1234"), withoutOptionals);
+        JsonObject plain = parse(OwOMuxClient.buildRegisterRequest("OSRS", "", 1234L, null, null));
+        assertEquals("2.0", plain.get("jsonrpc").getAsString());
+        assertEquals("ctl/call", plain.get("method").getAsString());
+        JsonObject plainParams = plain.getAsJsonObject("params");
+        assertEquals("register_external_app_session", plainParams.get("name").getAsString());
+        JsonObject plainArgs = plainParams.getAsJsonObject("arguments");
+        assertEquals("OSRS", plainArgs.get("title").getAsString());
+        assertEquals("RuneLite", plainArgs.get("app_name").getAsString());
+        assertEquals(1234L, plainArgs.get("pid").getAsLong());
+        assertFalse(plainArgs.has("folder"));
+        assertFalse(plainArgs.has("adopt_session_id"));
+        assertFalse(plainArgs.has("window_key"));
 
-        List<String> withNonPositiveAdopt = OwOMuxClient.buildRegisterArgs("/bin/owo-mux", "OSRS", "", 1234L, 0L);
-        assertEquals(withoutOptionals, withNonPositiveAdopt);
+        JsonObject secondary = parse(
+            OwOMuxClient.buildRegisterRequest("NPC Goblin", "Games", 5678L, null, "consts-models:1"));
+        JsonObject secArgs = secondary.getAsJsonObject("params").getAsJsonObject("arguments");
+        assertEquals("NPC Goblin", secArgs.get("title").getAsString());
+        assertEquals("Games", secArgs.get("folder").getAsString());
+        assertEquals("consts-models:1", secArgs.get("window_key").getAsString());
+        assertFalse(secArgs.has("adopt_session_id"));
 
-        List<String> withNegativeAdopt = OwOMuxClient.buildRegisterArgs("/bin/owo-mux", "OSRS", "", 1234L, -7L);
-        assertEquals(withoutOptionals, withNegativeAdopt);
-
-        List<String> withFolderAndAdopt = OwOMuxClient.buildRegisterArgs("/bin/owo-mux", "  ", "Games", 5678L, 99L);
-        assertEquals(List.of(
-            "/bin/owo-mux", "ctl", "session", "register-app",
-            "--title", "OSRS",
-            "--app-name", "RuneLite",
-            "--pid", "5678",
-            "--folder", "Games",
-            "--adopt-session", "99"), withFolderAndAdopt);
+        JsonObject adopted = parse(OwOMuxClient.buildRegisterRequest("  ", "Games", 5678L, 99L, " "));
+        JsonObject adoptArgs = adopted.getAsJsonObject("params").getAsJsonObject("arguments");
+        assertEquals("OSRS", adoptArgs.get("title").getAsString());
+        assertEquals(99L, adoptArgs.get("adopt_session_id").getAsLong());
+        assertFalse(adoptArgs.has("window_key"));
     }
 
     @Test
-    public void buildSetStatusArgsOmitsEmptySubtitle()
+    public void buildSetStatusFocusReleaseCloseAndWatchStageMatchWireContract()
     {
-        List<String> running = OwOMuxClient.buildSetStatusArgs("/bin/owo-mux", 9L, "running", "");
-        assertEquals(List.of(
-            "/bin/owo-mux", "ctl", "session", "set-status",
-            "--id", "9",
-            "--status", "running"), running);
+        JsonObject statusRunning = parse(OwOMuxClient.buildSetStatusRequest(9L, "running", ""));
+        JsonObject runningArgs = statusRunning.getAsJsonObject("params").getAsJsonObject("arguments");
+        assertEquals("set_session_status", statusRunning.getAsJsonObject("params").get("name").getAsString());
+        assertEquals(9L, runningArgs.get("session_id").getAsLong());
+        assertEquals("running", runningArgs.get("status").getAsString());
+        assertFalse(runningArgs.has("subtitle"));
 
-        List<String> attention = OwOMuxClient.buildSetStatusArgs("/bin/owo-mux", 9L, "needs_attention", "Idle");
-        assertEquals(List.of(
-            "/bin/owo-mux", "ctl", "session", "set-status",
-            "--id", "9",
-            "--status", "needs_attention",
-            "--subtitle", "Idle"), attention);
+        JsonObject statusAlert = parse(OwOMuxClient.buildSetStatusRequest(9L, "needs_attention", "Idle"));
+        assertEquals("Idle", statusAlert.getAsJsonObject("params").getAsJsonObject("arguments").get("subtitle").getAsString());
+
+        JsonObject focus = parse(OwOMuxClient.buildFocusSessionRequest(12L, true));
+        assertEquals("focus_session", focus.getAsJsonObject("params").get("name").getAsString());
+        assertEquals(12L, focus.getAsJsonObject("params").getAsJsonObject("arguments").get("session_id").getAsLong());
+        assertTrue(focus.getAsJsonObject("params").getAsJsonObject("arguments").get("activate").getAsBoolean());
+
+        JsonObject release = parse(OwOMuxClient.buildReleaseAppRequest(12L));
+        assertEquals("release_external_app_session", release.getAsJsonObject("params").get("name").getAsString());
+        assertEquals(12L, release.getAsJsonObject("params").getAsJsonObject("arguments").get("session_id").getAsLong());
+
+        JsonObject close = parse(OwOMuxClient.buildCloseSessionRequest(12L));
+        assertEquals("close_session", close.getAsJsonObject("params").get("name").getAsString());
+        assertEquals(12L, close.getAsJsonObject("params").getAsJsonObject("arguments").get("session_id").getAsLong());
+
+        JsonObject watch = parse(OwOMuxClient.buildWatchStageRequest(12L));
+        assertEquals("ctl/watch_stage", watch.get("method").getAsString());
+        assertEquals(12L, watch.getAsJsonObject("params").get("session_id").getAsLong());
     }
 
     @Test
-    public void buildWatchStageReleaseAndCloseArgsMatchProtocol()
+    public void releaseAppUsesReleaseRpcAndFallsBackToCloseOnError()
     {
-        assertEquals(
-            List.of("/bin/owo-mux", "ctl", "session", "watch-stage", "--id", "12"),
-            OwOMuxClient.buildWatchStageArgs("/bin/owo-mux", 12L));
-        assertEquals(
-            List.of("/bin/owo-mux", "ctl", "session", "release-app", "--id", "12"),
-            OwOMuxClient.buildReleaseAppArgs("/bin/owo-mux", 12L));
-        assertEquals(
-            List.of("/bin/owo-mux", "ctl", "sessions", "close", "12"),
-            OwOMuxClient.buildCloseArgs("/bin/owo-mux", 12L));
-    }
+        Path sock = Paths.get("/tmp/owo-control.sock");
 
-    @Test
-    public void registerAppPassesAdoptSessionFlagWhenProvidedAndOmitsWhenNull()
-    {
-        List<List<String>> calls = new ArrayList<>();
-        OwOMuxClient client = new OwOMuxClient((args, timeoutMs) ->
+        List<String> supportedCalls = new ArrayList<>();
+        OwOMuxClient supportedClient = new OwOMuxClient((socketPath, requestLine, timeoutMs) ->
         {
-            calls.add(args);
-            return Optional.of("{\"session_id\":77,\"adopted\":true}");
+            supportedCalls.add(parse(requestLine).getAsJsonObject("params").get("name").getAsString());
+            return Optional.of("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}");
         });
-        Path bin = Paths.get("/bin/owo-mux");
+        supportedClient.releaseApp(sock, 55L);
+        assertEquals(List.of("release_external_app_session"), supportedCalls);
 
-        assertEquals(OptionalLong.of(77L), client.registerApp(bin, "OSRS", "", 111L, 77L));
-        assertEquals(OptionalLong.of(77L), client.registerApp(bin, "OSRS", "", 111L, null));
-
-        assertEquals(2, calls.size());
-        assertEquals(List.of(
-            "/bin/owo-mux", "ctl", "session", "register-app",
-            "--title", "OSRS",
-            "--app-name", "RuneLite",
-            "--pid", "111",
-            "--adopt-session", "77"), calls.get(0));
-        assertEquals(List.of(
-            "/bin/owo-mux", "ctl", "session", "register-app",
-            "--title", "OSRS",
-            "--app-name", "RuneLite",
-            "--pid", "111"), calls.get(1));
-    }
-
-    @Test
-    public void releaseAppUsesReleaseCommandAndFallsBackToCloseWhenUnsupported()
-    {
-        Path bin = Paths.get("/bin/owo-mux");
-
-        List<List<String>> supportedCalls = new ArrayList<>();
-        OwOMuxClient supportedClient = new OwOMuxClient((args, timeoutMs) ->
+        List<String> legacyCalls = new ArrayList<>();
+        OwOMuxClient legacyClient = new OwOMuxClient((socketPath, requestLine, timeoutMs) ->
         {
-            supportedCalls.add(args);
-            return Optional.of("{\"ok\":true}");
-        });
-        supportedClient.releaseApp(bin, 55L);
-        assertEquals(
-            List.of(List.of("/bin/owo-mux", "ctl", "session", "release-app", "--id", "55")),
-            supportedCalls);
-
-        List<List<String>> legacyCalls = new ArrayList<>();
-        OwOMuxClient legacyClient = new OwOMuxClient((args, timeoutMs) ->
-        {
-            legacyCalls.add(args);
-            if (args.contains("release-app"))
+            String name = parse(requestLine).getAsJsonObject("params").get("name").getAsString();
+            legacyCalls.add(name);
+            if ("release_external_app_session".equals(name))
             {
-                return Optional.empty();
+                return Optional.of("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"unsupported\"}}");
             }
-            return Optional.of("{\"ok\":true}");
+            return Optional.of("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}");
         });
-        legacyClient.releaseApp(bin, 55L);
-        assertEquals(List.of(
-            List.of("/bin/owo-mux", "ctl", "session", "release-app", "--id", "55"),
-            List.of("/bin/owo-mux", "ctl", "sessions", "close", "55")), legacyCalls);
+        legacyClient.releaseApp(sock, 55L);
+        assertEquals(List.of("release_external_app_session", "close_session"), legacyCalls);
     }
 
     @Test
-    public void resolveBinaryUsesOverrideThenPathAndGracefullyHandlesMissing() throws Exception
+    public void resolveSocketSupportsOverrideDefaultFallbackAndMissing() throws Exception
     {
-        Path tempDir = Files.createTempDirectory("owomux-bin-test");
+        Path tempHome = Files.createTempDirectory("owomux-sock-test");
         try
         {
-            Path fakeBin = tempDir.resolve("owo-mux");
-            Files.writeString(fakeBin, "#!/bin/sh\n");
-            assertTrue(fakeBin.toFile().setExecutable(true));
+            Path defaultDir = tempHome.resolve("Library/Application Support/owo/mux");
+            Files.createDirectories(defaultDir);
+            Path defaultSock = defaultDir.resolve("control.sock");
+            Files.writeString(defaultSock, "");
 
-            Optional<Path> viaOverride = OwOMuxClient.resolveBinary(fakeBin.toString(), "", "");
-            assertEquals(Optional.of(fakeBin), viaOverride);
+            assertEquals(Optional.of(defaultSock), OwOMuxClient.resolveSocket("", tempHome.toString()));
 
-            Optional<Path> viaPath = OwOMuxClient.resolveBinary("", tempDir.toString(), "");
-            assertEquals(Optional.of(fakeBin), viaPath);
+            Path legacyBin = tempHome.resolve("owo-mux");
+            Files.writeString(legacyBin, "#!/bin/sh\n");
+            assertTrue(legacyBin.toFile().setExecutable(true));
+            assertEquals(Optional.of(defaultSock),
+                OwOMuxClient.resolveSocket(legacyBin.toString(), tempHome.toString()));
 
-            Optional<Path> missingOverride = OwOMuxClient.resolveBinary(tempDir.resolve("missing").toString(), "", "");
-            assertFalse(missingOverride.isPresent());
+            Path customSock = tempHome.resolve("custom.sock");
+            Files.writeString(customSock, "");
+            assertEquals(Optional.of(customSock),
+                OwOMuxClient.resolveSocket(customSock.toString(), tempHome.toString()));
+
+            assertFalse(OwOMuxClient.resolveSocket(tempHome.resolve("missing.sock").toString(), tempHome.toString())
+                .isPresent());
         }
         finally
         {
-            Files.deleteIfExists(tempDir.resolve("owo-mux"));
-            Files.deleteIfExists(tempDir);
+            Files.deleteIfExists(tempHome.resolve("custom.sock"));
+            Files.deleteIfExists(tempHome.resolve("owo-mux"));
+            Files.deleteIfExists(tempHome.resolve("Library/Application Support/owo/mux/control.sock"));
+            Files.deleteIfExists(tempHome.resolve("Library/Application Support/owo/mux"));
+            Files.deleteIfExists(tempHome.resolve("Library/Application Support/owo"));
+            Files.deleteIfExists(tempHome.resolve("Library/Application Support"));
+            Files.deleteIfExists(tempHome.resolve("Library"));
+            Files.deleteIfExists(tempHome);
         }
     }
 
@@ -193,14 +193,15 @@ public class OwOMuxClientTest
     public void stageWatcherDeliversImmediateSnapshotAndSignalsDisconnectOnEof() throws Exception
     {
         String json = "{\"session_id\":5,\"selected\":true,\"mux_visible\":true,\"mux_frontmost\":true,"
-            + "\"native_fullscreen\":false,\"x\":10,\"y\":20,\"width\":800,\"height\":600}";
-        Process process = new ProcessBuilder("/bin/sh", "-c", "printf '%s\\n' '" + json + "'").start();
+            + "\"native_fullscreen\":false,\"x\":10,\"y\":20,\"width\":800,\"height\":600}\n";
+        BufferedReader reader = new BufferedReader(new StringReader(json));
         CountDownLatch snapshotLatch = new CountDownLatch(1);
         CountDownLatch disconnectLatch = new CountDownLatch(1);
         AtomicReference<StageDockController.StageSnapshot> received = new AtomicReference<>();
 
-        OwOMuxClient.StageWatcher watcher = OwOMuxClient.createWatchStageForProcess(
-            process,
+        OwOMuxClient.StageWatcher watcher = OwOMuxClient.createWatchStageForStream(
+            reader,
+            reader,
             snapshot ->
             {
                 received.set(snapshot);
@@ -217,19 +218,72 @@ public class OwOMuxClientTest
     }
 
     @Test
-    public void stageWatcherCloseTerminatesChildProcessWithoutCallingDisconnect() throws Exception
+    public void stageWatcherCloseUnblocksWithoutCallingDisconnect() throws Exception
     {
-        Process process = new ProcessBuilder("/bin/sh", "-c", "sleep 30").start();
+        PipedWriter pipe = new PipedWriter();
+        PipedReader reader = new PipedReader(pipe);
         CountDownLatch disconnectLatch = new CountDownLatch(1);
 
-        OwOMuxClient.StageWatcher watcher = OwOMuxClient.createWatchStageForProcess(
-            process,
+        OwOMuxClient.StageWatcher watcher = OwOMuxClient.createWatchStageForStream(
+            new BufferedReader(reader),
+            () ->
+            {
+                reader.close();
+                pipe.close();
+            },
             snapshot -> {},
             disconnectLatch::countDown);
         watcher.start();
         watcher.close();
 
-        assertFalse("child process should be terminated on close", process.isAlive());
-        assertFalse("clean close should not trigger reconnect", disconnectLatch.await(150, TimeUnit.MILLISECONDS));
+        assertFalse("clean close should not trigger disconnect", disconnectLatch.await(150, TimeUnit.MILLISECONDS));
+    }
+
+    @Test
+    public void unixDomainSocketRoundTripsJsonRpcOnMacOs() throws Exception
+    {
+        assumeTrue(UnixDomainSocket.isSupported());
+
+        Path tempDir = Files.createTempDirectory("owomux-uds");
+        Path sockPath = tempDir.resolve("c.sock");
+        Process server = new ProcessBuilder(
+            "python3", "-I", "-c",
+            "import os, socket, sys\n"
+                + "p = sys.argv[1]\n"
+                + "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                + "s.bind(p)\n"
+                + "s.listen(1)\n"
+                + "sys.stdout.write('READY\\n'); sys.stdout.flush()\n"
+                + "conn, _ = s.accept()\n"
+                + "data = b''\n"
+                + "while b'\\n' not in data:\n"
+                + "    chunk = conn.recv(4096)\n"
+                + "    if not chunk: break\n"
+                + "    data += chunk\n"
+                + "conn.sendall(b'{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"session_id\":123}}\\n')\n"
+                + "conn.close(); s.close()\n",
+            sockPath.toString()).start();
+        try
+        {
+            BufferedReader serverOut = new BufferedReader(
+                new java.io.InputStreamReader(server.getInputStream(), StandardCharsets.UTF_8));
+            assertEquals("READY", serverOut.readLine());
+
+            OwOMuxClient liveClient = new OwOMuxClient();
+            OptionalLong sid = liveClient.registerApp(sockPath, "NPC Goblin", "Games", 4242L, null, "consts-models:1");
+            assertEquals(OptionalLong.of(123L), sid);
+        }
+        finally
+        {
+            server.destroyForcibly();
+            server.waitFor(2, TimeUnit.SECONDS);
+            Files.deleteIfExists(sockPath);
+            Files.deleteIfExists(tempDir);
+        }
+    }
+
+    private static JsonObject parse(String json)
+    {
+        return new JsonParser().parse(json).getAsJsonObject();
     }
 }

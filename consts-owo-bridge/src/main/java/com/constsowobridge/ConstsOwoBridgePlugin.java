@@ -2,11 +2,15 @@ package com.constsowobridge;
 
 import com.constsexp.ConstsExpPlugin;
 import com.google.inject.Provides;
+import java.awt.AWTEvent;
 import java.awt.BorderLayout;
 import java.awt.Canvas;
 import java.awt.Frame;
+import java.awt.HeadlessException;
 import java.awt.Rectangle;
+import java.awt.Toolkit;
 import java.awt.Window;
+import java.awt.event.AWTEventListener;
 import java.awt.event.MouseEvent;
 import java.io.IOException;
 import java.nio.file.Path;
@@ -101,13 +105,15 @@ public class ConstsOwoBridgePlugin extends Plugin
     // Guarded by bridgeLock so connect, disconnect, watch-stage EOF, and JVM shutdown never race.
     private final Object bridgeLock = new Object();
     private volatile boolean started;
-    private volatile Path activeBin;
+    private volatile Path activeSocket;
     private volatile long activeSessionId = -1L;
     private volatile long lastLoggedSessionId = -1L;
     private int consecutiveDisconnects;
     private OwOMuxClient.StageWatcher stageWatcher;
     private volatile StageDockController.StageSnapshot lastSnapshot;
     private volatile OwOMuxStateMapper.StatusUpdate lastMappedStatus;
+    private ViewerWindowDockManager viewerDockManager;
+    private AWTEventListener viewerWindowListener;
 
     private final MouseListener interactionListener = new MouseAdapter()
     {
@@ -148,6 +154,17 @@ public class ConstsOwoBridgePlugin extends Plugin
             thread.setDaemon(true);
             return thread;
         });
+        viewerDockManager = new ViewerWindowDockManager(
+            muxClient,
+            () -> executor,
+            () -> activeSocket,
+            () -> config.dockToTerminalPane(),
+            () -> config.sessionFolder(),
+            this::resolveRuneLiteFrame,
+            ConstsOwoBridgePlugin::applyDockActionToFrame,
+            frame -> SwingUtilities.invokeLater(frame::dispose),
+            ViewerWindowDockManager.DEFAULT_DISPOSE_GRACE_MS);
+        registerViewerWindowListener();
         mouseManager.registerMouseListener(interactionListener);
         shutdownHook = new Thread(this::cleanupOnJvmShutdown, "consts-owo-bridge-shutdown");
         try
@@ -221,10 +238,12 @@ public class ConstsOwoBridgePlugin extends Plugin
             configPanel = null;
         }
         mouseManager.unregisterMouseListener(interactionListener);
+        unregisterViewerWindowListener();
         removeShutdownHook();
         disconnectAndReleaseSession();
         releaseWindowAlwaysOnTop();
         setConstsExpSoundMuted(false);
+        viewerDockManager = null;
 
         ScheduledExecutorService exec = executor;
         executor = null;
@@ -289,7 +308,8 @@ public class ConstsOwoBridgePlugin extends Plugin
         }
         else if (ConstsOwoBridgeConfig.DOCK_TO_PANE_KEY.equals(key))
         {
-            if (!config.dockToTerminalPane())
+            boolean dockEnabled = config.dockToTerminalPane();
+            if (!dockEnabled)
             {
                 releaseWindowAlwaysOnTop();
             }
@@ -300,6 +320,11 @@ public class ConstsOwoBridgePlugin extends Plugin
                 {
                     applyDockAction(StageDockController.decide(snapshot, true));
                 }
+            }
+            ViewerWindowDockManager manager = viewerDockManager;
+            if (manager != null)
+            {
+                manager.onDockPreferenceChanged(dockEnabled);
             }
         }
         else if (ConstsOwoBridgeConfig.SESSION_TITLE_KEY.equals(key)
@@ -320,7 +345,7 @@ public class ConstsOwoBridgePlugin extends Plugin
 
     private boolean isConnected()
     {
-        return activeSessionId > 0L && activeBin != null;
+        return activeSessionId > 0L && activeSocket != null;
     }
 
     private void resetReconnectBackoff()
@@ -338,19 +363,19 @@ public class ConstsOwoBridgePlugin extends Plugin
             return;
         }
 
-        Optional<Path> binOpt = muxClient.resolveBinary(config.owoMuxBin());
-        if (!binOpt.isPresent())
+        Optional<Path> socketOpt = muxClient.resolveSocket(config.owoMuxBin());
+        if (!socketOpt.isPresent())
         {
-            log.debug("owo-mux binary not found; scheduling reconnect");
+            log.debug("OwO Mux control socket not found; scheduling reconnect");
             scheduleReconnect();
             return;
         }
 
-        Path bin = binOpt.get();
+        Path socket = socketOpt.get();
         long pid = ProcessHandle.current().pid();
         Long adoptSessionId = OwOMuxClient.parseAdoptSessionId(System.getenv(OwOMuxClient.ADOPT_SESSION_ENV));
         OptionalLong sessionIdOpt = muxClient.registerApp(
-            bin, config.sessionTitle(), config.sessionFolder(), pid, adoptSessionId);
+            socket, config.sessionTitle(), config.sessionFolder(), pid, adoptSessionId);
         if (!sessionIdOpt.isPresent())
         {
             log.debug("OwO Mux not reachable; scheduling reconnect");
@@ -362,14 +387,14 @@ public class ConstsOwoBridgePlugin extends Plugin
         OwOMuxClient.StageWatcher watcher;
         try
         {
-            watcher = muxClient.createWatchStage(bin, sessionId,
+            watcher = muxClient.createWatchStage(socket, sessionId,
                 snapshot -> onStageSnapshot(sessionId, snapshot),
                 () -> onWatchStageDisconnected(sessionId));
         }
         catch (IOException ex)
         {
-            log.debug("Failed to start owo-mux watch-stage: {}", ex.getMessage());
-            muxClient.releaseApp(bin, sessionId);
+            log.debug("Failed to start OwO Mux watch-stage: {}", ex.getMessage());
+            muxClient.releaseApp(socket, sessionId);
             scheduleReconnect();
             return;
         }
@@ -380,11 +405,11 @@ public class ConstsOwoBridgePlugin extends Plugin
             if (!started || !config.enableBridge())
             {
                 watcher.close();
-                muxClient.releaseApp(bin, sessionId);
+                muxClient.releaseApp(socket, sessionId);
                 return;
             }
             cancelReconnectLocked();
-            activeBin = bin;
+            activeSocket = socket;
             activeSessionId = sessionId;
             stageWatcher = watcher;
             deduplicator.reset();
@@ -396,6 +421,11 @@ public class ConstsOwoBridgePlugin extends Plugin
         watcher.start();
         syncChimeMute();
         syncStatusNow();
+        ViewerWindowDockManager manager = viewerDockManager;
+        if (manager != null)
+        {
+            manager.dockExistingViewers();
+        }
         if (logAtInfo)
         {
             log.info("Connected to OwO Mux as session {}", sessionId);
@@ -440,13 +470,18 @@ public class ConstsOwoBridgePlugin extends Plugin
             consecutiveDisconnects++;
             closeWatcherLocked();
             activeSessionId = -1L;
-            activeBin = null;
+            activeSocket = null;
             lastSnapshot = null;
             deduplicator.reset();
         }
 
         if (disconnected)
         {
+            ViewerWindowDockManager manager = viewerDockManager;
+            if (manager != null)
+            {
+                manager.releaseAll(null, false);
+            }
             setConstsExpSoundMuted(false);
             releaseWindowAlwaysOnTop();
             if (started && config.enableBridge())
@@ -458,15 +493,15 @@ public class ConstsOwoBridgePlugin extends Plugin
 
     private void disconnectAndReleaseSession()
     {
-        Path binToRelease;
+        Path socketToRelease;
         long sessionIdToRelease;
         synchronized (bridgeLock)
         {
             cancelReconnectLocked();
             closeWatcherLocked();
-            binToRelease = activeBin;
+            socketToRelease = activeSocket;
             sessionIdToRelease = activeSessionId;
-            activeBin = null;
+            activeSocket = null;
             activeSessionId = -1L;
             lastLoggedSessionId = -1L;
             consecutiveDisconnects = 0;
@@ -474,10 +509,15 @@ public class ConstsOwoBridgePlugin extends Plugin
             deduplicator.reset();
         }
 
-        setConstsExpSoundMuted(false);
-        if (binToRelease != null && sessionIdToRelease > 0L)
+        ViewerWindowDockManager manager = viewerDockManager;
+        if (manager != null)
         {
-            muxClient.releaseApp(binToRelease, sessionIdToRelease);
+            manager.releaseAll(socketToRelease, true);
+        }
+        setConstsExpSoundMuted(false);
+        if (socketToRelease != null && sessionIdToRelease > 0L)
+        {
+            muxClient.releaseApp(socketToRelease, sessionIdToRelease);
         }
     }
 
@@ -538,9 +578,9 @@ public class ConstsOwoBridgePlugin extends Plugin
 
     private void syncStatusNow()
     {
-        Path bin = activeBin;
+        Path socket = activeSocket;
         long sessionId = activeSessionId;
-        if (!started || bin == null || sessionId <= 0L)
+        if (!started || socket == null || sessionId <= 0L)
         {
             return;
         }
@@ -558,7 +598,7 @@ public class ConstsOwoBridgePlugin extends Plugin
             return;
         }
 
-        boolean ok = muxClient.setStatus(bin, sessionId, next.getStatus(), next.getSubtitle());
+        boolean ok = muxClient.setStatus(socket, sessionId, next.getStatus(), next.getSubtitle());
         if (!ok)
         {
             handleDisconnect(sessionId);
@@ -601,49 +641,97 @@ public class ConstsOwoBridgePlugin extends Plugin
         {
             return;
         }
-        SwingUtilities.invokeLater(() ->
+        SwingUtilities.invokeLater(() -> applyDockActionOnEdt(resolveRuneLiteFrame(), action));
+    }
+
+    static void applyDockActionToFrame(JFrame frame, StageDockController.DockAction action)
+    {
+        if (frame == null || action == null || action.getKind() == StageDockController.DockAction.Kind.NONE)
         {
-            JFrame frame = resolveRuneLiteFrame();
-            if (frame == null)
+            return;
+        }
+        SwingUtilities.invokeLater(() -> applyDockActionOnEdt(frame, action));
+    }
+
+    private static void applyDockActionOnEdt(JFrame frame, StageDockController.DockAction action)
+    {
+        if (frame == null || !frame.isDisplayable())
+        {
+            return;
+        }
+        switch (action.getKind())
+        {
+            case DOCK_FRONT:
+                Rectangle target = action.getBounds();
+                if ((frame.getExtendedState() & Frame.ICONIFIED) != 0)
+                {
+                    frame.setExtendedState(frame.getExtendedState() & ~Frame.ICONIFIED);
+                }
+                if (target != null && !target.equals(frame.getBounds()))
+                {
+                    frame.setBounds(target);
+                }
+                if (!frame.isAlwaysOnTop())
+                {
+                    frame.setAlwaysOnTop(true);
+                }
+                frame.toFront();
+                break;
+            case PARK_BACK:
+                if (frame.isAlwaysOnTop())
+                {
+                    frame.setAlwaysOnTop(false);
+                }
+                // Never call setVisible(false): OSRS and model viewers keep rendering with instant switching.
+                frame.toBack();
+                break;
+            case RELEASE_TOP:
+                if (frame.isAlwaysOnTop())
+                {
+                    frame.setAlwaysOnTop(false);
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void registerViewerWindowListener()
+    {
+        try
+        {
+            AWTEventListener listener = event ->
             {
-                return;
-            }
-            switch (action.getKind())
+                ViewerWindowDockManager manager = viewerDockManager;
+                if (manager != null)
+                {
+                    manager.onAwtEvent(event);
+                }
+            };
+            Toolkit.getDefaultToolkit().addAWTEventListener(listener, AWTEvent.WINDOW_EVENT_MASK);
+            viewerWindowListener = listener;
+        }
+        catch (HeadlessException ex)
+        {
+            log.debug("Headless environment; skipping AWT viewer window listener registration");
+        }
+    }
+
+    private void unregisterViewerWindowListener()
+    {
+        AWTEventListener listener = viewerWindowListener;
+        viewerWindowListener = null;
+        if (listener != null)
+        {
+            try
             {
-                case DOCK_FRONT:
-                    Rectangle target = action.getBounds();
-                    if ((frame.getExtendedState() & Frame.ICONIFIED) != 0)
-                    {
-                        frame.setExtendedState(frame.getExtendedState() & ~Frame.ICONIFIED);
-                    }
-                    if (target != null && !target.equals(frame.getBounds()))
-                    {
-                        frame.setBounds(target);
-                    }
-                    if (!frame.isAlwaysOnTop())
-                    {
-                        frame.setAlwaysOnTop(true);
-                    }
-                    frame.toFront();
-                    break;
-                case PARK_BACK:
-                    if (frame.isAlwaysOnTop())
-                    {
-                        frame.setAlwaysOnTop(false);
-                    }
-                    // Never call setVisible(false): OSRS keeps rendering with 0ms instant switch.
-                    frame.toBack();
-                    break;
-                case RELEASE_TOP:
-                    if (frame.isAlwaysOnTop())
-                    {
-                        frame.setAlwaysOnTop(false);
-                    }
-                    break;
-                default:
-                    break;
+                Toolkit.getDefaultToolkit().removeAWTEventListener(listener);
             }
-        });
+            catch (HeadlessException ignored)
+            {
+                // Nothing to unregister in headless environments.
+            }
+        }
     }
 
     private void releaseWindowAlwaysOnTop()
