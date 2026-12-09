@@ -226,7 +226,7 @@ public interface ConstsExpConfig extends Config
     )
     default int xpDropAfterMinutes()
     {
-        return 60;
+        return 30;
     }
 
     @ConfigItem(
