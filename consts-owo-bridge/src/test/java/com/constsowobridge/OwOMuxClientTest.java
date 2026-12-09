@@ -28,20 +28,16 @@ import org.junit.Test;
 public class OwOMuxClientTest
 {
     @Test
-    public void parseSessionIdHandlesJsonRpcResultTopLevelAndNestedShapes()
+    public void parseSessionIdHandlesJsonRpcResultAndRejectsErrorsOrInvalidShapes()
     {
         assertEquals(OptionalLong.of(19L),
             OwOMuxClient.parseSessionId("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"session_id\":19}}"));
-        assertEquals(OptionalLong.of(19L),
-            OwOMuxClient.parseSessionId("{\"session_id\":19,\"adopted\":true}"));
         assertEquals(OptionalLong.of(42L),
-            OwOMuxClient.parseSessionId("{\"session_id\":\"42\"}"));
-        assertEquals(OptionalLong.of(7L),
-            OwOMuxClient.parseSessionId("{\"data\":{\"session_id\":7}}"));
+            OwOMuxClient.parseSessionId("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"session_id\":\"42\",\"adopted\":true}}"));
         assertFalse(OwOMuxClient.parseSessionId("").isPresent());
         assertFalse(OwOMuxClient.parseSessionId("not-json").isPresent());
         assertFalse(OwOMuxClient.parseSessionId("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"denied\"}}").isPresent());
-        assertFalse(OwOMuxClient.parseSessionId("{\"session_id\":0}").isPresent());
+        assertFalse(OwOMuxClient.parseSessionId("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"session_id\":0}}").isPresent());
     }
 
     @Test

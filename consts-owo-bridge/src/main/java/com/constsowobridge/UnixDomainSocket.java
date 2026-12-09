@@ -12,7 +12,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Locale;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Minimal Java 11 macOS Unix domain stream socket over JNA libc. Avoids spawning CLI subprocesses and presents
@@ -51,12 +50,16 @@ final class UnixDomainSocket implements Closeable
     private static volatile LibC cachedLibC;
 
     private final LibC libc;
-    private final AtomicInteger fd;
+    // Guards fd lifetime so close() wakes blocked syscalls via shutdown() and defers libc.close() until inFlight == 0.
+    private final Object fdLock = new Object();
+    private int fd;
+    private int inFlight;
+    private boolean closed;
 
     private UnixDomainSocket(LibC libc, int fd)
     {
         this.libc = libc;
-        this.fd = new AtomicInteger(fd);
+        this.fd = fd;
     }
 
     static boolean isSupported()
@@ -139,16 +142,23 @@ final class UnixDomainSocket implements Closeable
 
     private void setSocketTimeout(int optName, long timeoutMs) throws IOException
     {
-        int currentFd = fd.get();
+        int currentFd = acquireFd();
         if (currentFd < 0)
         {
             throw new IOException("Socket is closed");
         }
-        byte[] tv = encodeTimeval(timeoutMs);
-        int rc = libc.setsockopt(currentFd, SOL_SOCKET, optName, tv, tv.length);
-        if (rc < 0)
+        try
         {
-            throw new IOException("setsockopt(" + optName + ") failed (errno=" + Native.getLastError() + ")");
+            byte[] tv = encodeTimeval(timeoutMs);
+            int rc = libc.setsockopt(currentFd, SOL_SOCKET, optName, tv, tv.length);
+            if (rc < 0)
+            {
+                throw new IOException("setsockopt(" + optName + ") failed (errno=" + Native.getLastError() + ")");
+            }
+        }
+        finally
+        {
+            releaseFd();
         }
     }
 
@@ -157,16 +167,28 @@ final class UnixDomainSocket implements Closeable
         int offset = 0;
         while (offset < data.length)
         {
-            int currentFd = fd.get();
+            int currentFd = acquireFd();
             if (currentFd < 0)
             {
                 throw new IOException("Socket is closed");
             }
-            byte[] slice = offset == 0 ? data : Arrays.copyOfRange(data, offset, data.length);
-            long written = libc.write(currentFd, slice, new NativeLong(slice.length)).longValue();
+            long written;
+            int err = 0;
+            try
+            {
+                byte[] slice = offset == 0 ? data : Arrays.copyOfRange(data, offset, data.length);
+                written = libc.write(currentFd, slice, new NativeLong(slice.length)).longValue();
+                if (written < 0L)
+                {
+                    err = Native.getLastError();
+                }
+            }
+            finally
+            {
+                releaseFd();
+            }
             if (written < 0L)
             {
-                int err = Native.getLastError();
                 if (err == EINTR)
                 {
                     continue;
@@ -204,20 +226,32 @@ final class UnixDomainSocket implements Closeable
                 byte[] buf = (off == 0 && len == b.length) ? b : new byte[len];
                 while (true)
                 {
-                    int currentFd = fd.get();
+                    int currentFd = acquireFd();
                     if (currentFd < 0)
                     {
                         return -1;
                     }
-                    long n = libc.read(currentFd, buf, new NativeLong(len)).longValue();
+                    long n;
+                    int err = 0;
+                    try
+                    {
+                        n = libc.read(currentFd, buf, new NativeLong(len)).longValue();
+                        if (n < 0L)
+                        {
+                            err = Native.getLastError();
+                        }
+                    }
+                    finally
+                    {
+                        releaseFd();
+                    }
                     if (n < 0L)
                     {
-                        int err = Native.getLastError();
                         if (err == EINTR)
                         {
                             continue;
                         }
-                        if (fd.get() < 0)
+                        if (isClosed())
                         {
                             return -1;
                         }
@@ -241,11 +275,71 @@ final class UnixDomainSocket implements Closeable
     @Override
     public void close()
     {
-        int oldFd = fd.getAndSet(-1);
-        if (oldFd >= 0)
+        int fdToShutdown = -1;
+        int fdToClose = -1;
+        synchronized (fdLock)
         {
-            libc.shutdown(oldFd, SHUT_RDWR);
-            libc.close(oldFd);
+            if (closed)
+            {
+                return;
+            }
+            closed = true;
+            if (fd >= 0)
+            {
+                fdToShutdown = fd;
+                if (inFlight == 0)
+                {
+                    fdToClose = fd;
+                    fd = -1;
+                }
+            }
+        }
+        if (fdToShutdown >= 0)
+        {
+            libc.shutdown(fdToShutdown, SHUT_RDWR);
+        }
+        if (fdToClose >= 0)
+        {
+            libc.close(fdToClose);
+        }
+    }
+
+    private int acquireFd()
+    {
+        synchronized (fdLock)
+        {
+            if (closed || fd < 0)
+            {
+                return -1;
+            }
+            inFlight++;
+            return fd;
+        }
+    }
+
+    private void releaseFd()
+    {
+        int fdToClose = -1;
+        synchronized (fdLock)
+        {
+            inFlight--;
+            if (closed && inFlight == 0 && fd >= 0)
+            {
+                fdToClose = fd;
+                fd = -1;
+            }
+        }
+        if (fdToClose >= 0)
+        {
+            libc.close(fdToClose);
+        }
+    }
+
+    private boolean isClosed()
+    {
+        synchronized (fdLock)
+        {
+            return closed;
         }
     }
 

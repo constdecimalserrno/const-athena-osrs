@@ -235,6 +235,7 @@ public class ViewerWindowDockManagerTest
     public void muxSessionCloseDisposesViewerWhenBridgeConnectedButNotWhenBridgeDisconnected() throws Exception
     {
         CountDownLatch registeredLatch = new CountDownLatch(1);
+        CountDownLatch snapshotLatch = new CountDownLatch(1);
         CountDownLatch disposeLatch = new CountDownLatch(1);
 
         PipedWriter stagePipe = new PipedWriter();
@@ -271,7 +272,13 @@ public class ViewerWindowDockManagerTest
             () -> true,
             () -> "",
             () -> null,
-            (frame, action) -> {},
+            (frame, action) ->
+            {
+                if (frame == viewerFrame)
+                {
+                    snapshotLatch.countDown();
+                }
+            },
             frame ->
             {
                 if (frame == viewerFrame)
@@ -284,10 +291,79 @@ public class ViewerWindowDockManagerTest
         manager.onAwtEvent(new WindowEvent(viewerFrame, WindowEvent.WINDOW_OPENED));
         assertTrue(registeredLatch.await(2, TimeUnit.SECONDS));
 
+        // Emit initial snapshot so watcher is established before Mux closes the session.
+        stagePipe.write("{\"session_id\":88,\"selected\":true,\"mux_visible\":true,\"mux_frontmost\":true,"
+            + "\"native_fullscreen\":false,\"x\":10,\"y\":10,\"width\":800,\"height\":600}\n");
+        stagePipe.flush();
+        assertTrue(snapshotLatch.await(2, TimeUnit.SECONDS));
+
         // Simulate Mux closing the viewer session while the bridge remains connected.
         stagePipe.close();
         assertTrue("expected viewer JFrame to be disposed when Mux closes its session",
             disposeLatch.await(2, TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void watchStageErrorReleasesTopWithoutDisposingViewerFrame() throws Exception
+    {
+        CountDownLatch registeredLatch = new CountDownLatch(1);
+        CountDownLatch releaseTopLatch = new CountDownLatch(1);
+        AtomicBoolean disposed = new AtomicBoolean(false);
+
+        PipedWriter stagePipe = new PipedWriter();
+        PipedReader stageReader = new PipedReader(stagePipe);
+
+        OwOMuxClient client = new OwOMuxClient(
+            (socketPath, reqLine, timeoutMs) ->
+            {
+                JsonObject req = new JsonParser().parse(reqLine).getAsJsonObject();
+                String name = req.getAsJsonObject("params").get("name").getAsString();
+                if ("register_external_app_session".equals(name))
+                {
+                    return Optional.of("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"session_id\":89}}");
+                }
+                if ("focus_session".equals(name))
+                {
+                    registeredLatch.countDown();
+                }
+                return Optional.of("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}");
+            },
+            (socketPath, sessionId, onSnapshot, onDisconnect) ->
+                OwOMuxClient.createWatchStageForStream(
+                    new BufferedReader(stageReader), stageReader, onSnapshot, onDisconnect));
+
+        Path sock = Paths.get("/tmp/test-owo.sock");
+        JFrame viewerFrame = mock(JFrame.class);
+        when(viewerFrame.getTitle()).thenReturn("consts-Models: ErrorCase");
+        when(viewerFrame.isDisplayable()).thenReturn(true);
+
+        ViewerWindowDockManager manager = new ViewerWindowDockManager(
+            client,
+            () -> executor,
+            () -> sock,
+            () -> true,
+            () -> "",
+            () -> null,
+            (frame, action) ->
+            {
+                if (frame == viewerFrame && action.getKind() == StageDockController.DockAction.Kind.RELEASE_TOP)
+                {
+                    releaseTopLatch.countDown();
+                }
+            },
+            frame -> disposed.set(true),
+            0L);
+
+        manager.onAwtEvent(new WindowEvent(viewerFrame, WindowEvent.WINDOW_OPENED));
+        assertTrue(registeredLatch.await(2, TimeUnit.SECONDS));
+
+        // Simulate watch-stage JSON-RPC error instead of clean session close.
+        stagePipe.write("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"rejected\"}}\n");
+        stagePipe.flush();
+        stagePipe.close();
+
+        assertTrue("expected RELEASE_TOP on watch-stage error", releaseTopLatch.await(2, TimeUnit.SECONDS));
+        assertFalse("watch-stage error must not dispose viewer JFrame", disposed.get());
     }
 
     @Test

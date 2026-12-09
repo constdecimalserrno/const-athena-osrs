@@ -11,6 +11,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -128,9 +129,7 @@ final class ViewerWindowDockManager
 
     void dockViewer(JFrame frame, boolean focusOnRegister)
     {
-        Path socket = activeSocketSupplier.get();
-        ScheduledExecutorService exec = executorSupplier.get();
-        if (socket == null || exec == null || exec.isShutdown())
+        if (activeSocketSupplier.get() == null)
         {
             return;
         }
@@ -142,7 +141,7 @@ final class ViewerWindowDockManager
             }
         }
         String title = extractSessionTitle(frame.getTitle());
-        exec.execute(() -> registerAndWatchViewer(frame, title, focusOnRegister));
+        submit(() -> registerAndWatchViewer(frame, title, focusOnRegister));
     }
 
     private void registerAndWatchViewer(JFrame frame, String title, boolean focusOnRegister)
@@ -176,7 +175,7 @@ final class ViewerWindowDockManager
         {
             watcher = muxClient.createWatchStage(socket, sessionId,
                 snapshot -> onViewerSnapshot(frame, sessionId, snapshot),
-                () -> onViewerWatchDisconnected(frame, sessionId));
+                cleanEof -> onViewerWatchDisconnected(frame, sessionId, cleanEof));
         }
         catch (IOException ex)
         {
@@ -186,15 +185,20 @@ final class ViewerWindowDockManager
         }
 
         DockedViewer docked = new DockedViewer(frame, sessionId, watcher);
+        boolean registered = false;
         synchronized (lock)
         {
-            if (activeSocketSupplier.get() == null || !frame.isDisplayable() || dockedByFrame.containsKey(frame))
+            if (activeSocketSupplier.get() != null && frame.isDisplayable() && !dockedByFrame.containsKey(frame))
             {
-                watcher.close();
-                muxClient.releaseApp(socket, sessionId);
-                return;
+                dockedByFrame.put(frame, docked);
+                registered = true;
             }
-            dockedByFrame.put(frame, docked);
+        }
+        if (!registered)
+        {
+            watcher.close();
+            muxClient.releaseApp(socket, sessionId);
+            return;
         }
 
         watcher.start();
@@ -233,36 +237,26 @@ final class ViewerWindowDockManager
         }
         removed.watcher.close();
         Path socket = activeSocketSupplier.get();
-        ScheduledExecutorService exec = executorSupplier.get();
-        if (socket != null && exec != null && !exec.isShutdown())
+        if (socket != null)
         {
-            exec.execute(() -> muxClient.releaseApp(socket, removed.sessionId));
-        }
-        else if (socket != null)
-        {
-            muxClient.releaseApp(socket, removed.sessionId);
+            submit(() -> muxClient.releaseApp(socket, removed.sessionId));
         }
     }
 
-    private void onViewerWatchDisconnected(JFrame frame, long expectedSessionId)
+    private void onViewerWatchDisconnected(JFrame frame, long expectedSessionId, boolean cleanEof)
     {
-        ScheduledExecutorService exec = executorSupplier.get();
-        if (exec == null || exec.isShutdown())
-        {
-            return;
-        }
-        Runnable handleEof = () -> handleViewerWatchEof(frame, expectedSessionId);
+        Runnable handleEof = () -> handleViewerWatchEof(frame, expectedSessionId, cleanEof);
         if (disposeGraceMs > 0L)
         {
-            exec.schedule(handleEof, disposeGraceMs, TimeUnit.MILLISECONDS);
+            schedule(handleEof, disposeGraceMs);
         }
         else
         {
-            exec.execute(handleEof);
+            submit(handleEof);
         }
     }
 
-    private void handleViewerWatchEof(JFrame frame, long expectedSessionId)
+    private void handleViewerWatchEof(JFrame frame, long expectedSessionId, boolean cleanEof)
     {
         DockedViewer removed;
         synchronized (lock)
@@ -276,13 +270,47 @@ final class ViewerWindowDockManager
         }
         removed.watcher.close();
 
-        if (activeSocketSupplier.get() != null)
+        if (cleanEof && removed.lastSnapshot != null && activeSocketSupplier.get() != null)
         {
             frameDisposer.accept(frame);
         }
         else
         {
             dockActionApplier.accept(frame, StageDockController.DockAction.releaseTop());
+        }
+    }
+
+    private void submit(Runnable task)
+    {
+        ScheduledExecutorService exec = executorSupplier.get();
+        if (exec == null || exec.isShutdown())
+        {
+            return;
+        }
+        try
+        {
+            exec.execute(task);
+        }
+        catch (RejectedExecutionException ignored)
+        {
+            // Executor is shutting down; plugin teardown handles remaining cleanup.
+        }
+    }
+
+    private void schedule(Runnable task, long delayMs)
+    {
+        ScheduledExecutorService exec = executorSupplier.get();
+        if (exec == null || exec.isShutdown())
+        {
+            return;
+        }
+        try
+        {
+            exec.schedule(task, delayMs, TimeUnit.MILLISECONDS);
+        }
+        catch (RejectedExecutionException ignored)
+        {
+            // Executor is shutting down; plugin teardown handles remaining cleanup.
         }
     }
 

@@ -45,7 +45,7 @@ public final class OwOMuxClient
     interface WatchStageFactory
     {
         StageWatcher create(Path socketPath, long sessionId,
-            Consumer<StageDockController.StageSnapshot> onSnapshot, Runnable onDisconnect) throws IOException;
+            Consumer<StageDockController.StageSnapshot> onSnapshot, Consumer<Boolean> onDisconnect) throws IOException;
     }
 
     private final RpcTransport rpcTransport;
@@ -223,21 +223,7 @@ public final class OwOMuxClient
         JsonElement result = obj.get("result");
         if (result != null && result.isJsonObject())
         {
-            OptionalLong fromResult = extractPositiveLong(result.getAsJsonObject().get("session_id"));
-            if (fromResult.isPresent())
-            {
-                return fromResult;
-            }
-        }
-        OptionalLong direct = extractPositiveLong(obj.get("session_id"));
-        if (direct.isPresent())
-        {
-            return direct;
-        }
-        JsonElement data = obj.get("data");
-        if (data != null && data.isJsonObject())
-        {
-            return extractPositiveLong(data.getAsJsonObject().get("session_id"));
+            return extractPositiveLong(result.getAsJsonObject().get("session_id"));
         }
         return OptionalLong.empty();
     }
@@ -250,7 +236,7 @@ public final class OwOMuxClient
             return false;
         }
         JsonObject obj = parsed.get();
-        return !hasJsonRpcError(obj) && (obj.has("result") || obj.has("ok"));
+        return !hasJsonRpcError(obj) && obj.has("result");
     }
 
     public OptionalLong registerApp(Path socketPath, String title, String folder, long pid, Long adoptSessionId)
@@ -301,17 +287,29 @@ public final class OwOMuxClient
     public StageWatcher createWatchStage(Path socketPath, long sessionId,
         Consumer<StageDockController.StageSnapshot> onSnapshot, Runnable onDisconnect) throws IOException
     {
+        return createWatchStage(socketPath, sessionId, onSnapshot, cleanEof -> onDisconnect.run());
+    }
+
+    public StageWatcher createWatchStage(Path socketPath, long sessionId,
+        Consumer<StageDockController.StageSnapshot> onSnapshot, Consumer<Boolean> onDisconnect) throws IOException
+    {
         return watchStageFactory.create(socketPath, sessionId, onSnapshot, onDisconnect);
     }
 
     static StageWatcher createWatchStageForStream(BufferedReader reader, Closeable closeable,
         Consumer<StageDockController.StageSnapshot> onSnapshot, Runnable onDisconnect)
     {
+        return createWatchStageForStream(reader, closeable, onSnapshot, cleanEof -> onDisconnect.run());
+    }
+
+    static StageWatcher createWatchStageForStream(BufferedReader reader, Closeable closeable,
+        Consumer<StageDockController.StageSnapshot> onSnapshot, Consumer<Boolean> onDisconnect)
+    {
         return new StageWatcher(reader, closeable, null, onSnapshot, onDisconnect);
     }
 
     private static StageWatcher openSocketWatchStage(Path socketPath, long sessionId,
-        Consumer<StageDockController.StageSnapshot> onSnapshot, Runnable onDisconnect) throws IOException
+        Consumer<StageDockController.StageSnapshot> onSnapshot, Consumer<Boolean> onDisconnect) throws IOException
     {
         UnixDomainSocket socket = UnixDomainSocket.connect(socketPath, COMMAND_TIMEOUT_MS);
         try
@@ -440,12 +438,12 @@ public final class OwOMuxClient
         private final Closeable closeable;
         private final Runnable onFirstLine;
         private final Consumer<StageDockController.StageSnapshot> onSnapshot;
-        private final Runnable onDisconnect;
+        private final Consumer<Boolean> onDisconnect;
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private final Thread readerThread;
 
         private StageWatcher(BufferedReader reader, Closeable closeable, Runnable onFirstLine,
-            Consumer<StageDockController.StageSnapshot> onSnapshot, Runnable onDisconnect)
+            Consumer<StageDockController.StageSnapshot> onSnapshot, Consumer<Boolean> onDisconnect)
         {
             this.reader = reader;
             this.closeable = closeable;
@@ -464,6 +462,7 @@ public final class OwOMuxClient
         private void readLoop()
         {
             boolean firstLine = true;
+            boolean cleanEof = false;
             try
             {
                 String line;
@@ -475,7 +474,7 @@ public final class OwOMuxClient
                         if (isJsonRpcErrorLine(line))
                         {
                             log.debug("OwO Mux watch-stage rejected: {}", line);
-                            break;
+                            return;
                         }
                         if (onFirstLine != null)
                         {
@@ -484,6 +483,7 @@ public final class OwOMuxClient
                     }
                     StageDockController.parseJson(line).ifPresent(onSnapshot);
                 }
+                cleanEof = !closed.get();
             }
             catch (IOException ex)
             {
@@ -497,7 +497,7 @@ public final class OwOMuxClient
                 closeQuietly();
                 if (!closed.get())
                 {
-                    onDisconnect.run();
+                    onDisconnect.accept(cleanEof);
                 }
             }
         }

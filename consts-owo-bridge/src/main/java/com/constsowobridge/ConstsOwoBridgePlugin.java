@@ -98,7 +98,7 @@ public class ConstsOwoBridgePlugin extends Plugin
     private final OwOMuxClient muxClient = new OwOMuxClient();
     private final OwOMuxStateMapper.Deduplicator deduplicator = new OwOMuxStateMapper.Deduplicator();
 
-    private ScheduledExecutorService executor;
+    private volatile ScheduledExecutorService executor;
     private ScheduledFuture<?> reconnectFuture;
     private Thread shutdownHook;
 
@@ -112,7 +112,7 @@ public class ConstsOwoBridgePlugin extends Plugin
     private OwOMuxClient.StageWatcher stageWatcher;
     private volatile StageDockController.StageSnapshot lastSnapshot;
     private volatile OwOMuxStateMapper.StatusUpdate lastMappedStatus;
-    private ViewerWindowDockManager viewerDockManager;
+    private volatile ViewerWindowDockManager viewerDockManager;
     private AWTEventListener viewerWindowListener;
 
     private final MouseListener interactionListener = new MouseAdapter()
