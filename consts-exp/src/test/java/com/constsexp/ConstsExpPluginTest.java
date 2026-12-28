@@ -188,26 +188,41 @@ public class ConstsExpPluginTest
     // XP per hour
 
     @Test
-    public void xpPerHourCountsEachDropFromTheFirstTickClearsAtTheLoginScreenAndAtShutDown() throws Exception
+    public void xpPerHourCountsEachDropAfterLoginWarmupClearsAtLoginAndAtShutDown() throws Exception
     {
-        // At login the client may still read 0 XP; the login's burst of real values before the first tick isn't drops.
+        // At login the client may still read 0 XP; the login's burst of real values across the 2-tick warmup isn't drops.
+        plugin.onGameStateChanged(gameState(GameState.LOGGING_IN));
+        plugin.onGameStateChanged(gameState(GameState.LOADING));
         plugin.onGameStateChanged(gameState(GameState.LOGGED_IN));
+        when(client.getSkillExperience(Skill.MINING)).thenReturn(50_000);
         plugin.onStatChanged(new StatChanged(Skill.MINING, 50_000, 60, 60));
+        plugin.onGameTick(new GameTick());
+        // Still warming up after tick 1: a stat burst here is not an XP drop.
+        when(client.getSkillExperience(Skill.MINING)).thenReturn(50_035);
         plugin.onStatChanged(new StatChanged(Skill.MINING, 50_035, 60, 60));
         assertTrue(plugin.getXpRates().skills().isEmpty());
 
-        when(client.getSkillExperience(Skill.MINING)).thenReturn(50_035);
+        // Tick 2 finishes warmup and seeds current XP.
         plugin.onGameTick(new GameTick());
         plugin.onStatChanged(new StatChanged(Skill.MINING, 50_070, 60, 60));
         plugin.onStatChanged(new StatChanged(Skill.MINING, 50_105, 60, 60));
         assertEquals(List.of(Skill.MINING), plugin.getXpRates().skills());
         assertEquals(70, plugin.getXpRates().gained(Skill.MINING));
 
-        // A hop keeps it, and waits for a tick again; the login screen clears it.
+        // A hop keeps it and waits for the 2-tick warmup again; the login screen clears it.
         plugin.onGameStateChanged(gameState(GameState.HOPPING));
         plugin.onGameStateChanged(gameState(GameState.LOGGED_IN));
+        when(client.getSkillExperience(Skill.MINING)).thenReturn(50_105);
+        when(client.getSkillExperience(Skill.WOODCUTTING)).thenReturn(20_000);
         plugin.onStatChanged(new StatChanged(Skill.MINING, 50_105, 60, 60));
+        plugin.onGameTick(new GameTick());
+        plugin.onStatChanged(new StatChanged(Skill.WOODCUTTING, 20_000, 40, 40));
+        assertEquals(List.of(Skill.MINING), plugin.getXpRates().skills());
         assertEquals(70, plugin.getXpRates().gained(Skill.MINING));
+        plugin.onGameTick(new GameTick());
+        plugin.onStatChanged(new StatChanged(Skill.MINING, 50_140, 60, 60));
+        assertEquals(105, plugin.getXpRates().gained(Skill.MINING));
+
         plugin.onGameStateChanged(gameState(GameState.LOGIN_SCREEN));
         assertTrue(plugin.getXpRates().skills().isEmpty());
 
@@ -222,6 +237,117 @@ public class ConstsExpPluginTest
     }
 
     @Test
+    public void loggingInClearsExistingXpRatesEvenWithoutLoginScreen()
+    {
+        plugin.getXpRates().gain(Skill.MINING, 35, System.currentTimeMillis());
+        assertEquals(List.of(Skill.MINING), plugin.getXpRates().skills());
+
+        plugin.onGameStateChanged(gameState(GameState.LOGGING_IN));
+        assertTrue(plugin.getXpRates().skills().isEmpty());
+    }
+
+    @Test
+    public void delayedLoginStatBurstIsIgnoredAndRealDropsIncludingFromZeroCountAfterWarmup()
+    {
+        plugin.onGameStateChanged(gameState(GameState.LOGIN_SCREEN));
+        plugin.onGameStateChanged(gameState(GameState.LOGGING_IN));
+        plugin.onGameStateChanged(gameState(GameState.LOGGED_IN));
+
+        // Client still reports 0 XP across all skills on the first two ticks.
+        plugin.onGameTick(new GameTick());
+        plugin.onGameTick(new GameTick());
+
+        // Delayed UPDATE_STAT burst arrives after tick 2.
+        when(client.getSkillExperience(Skill.HITPOINTS)).thenReturn(1_154);
+        when(client.getSkillExperience(Skill.MINING)).thenReturn(50_000);
+        when(client.getSkillExperience(Skill.WOODCUTTING)).thenReturn(80_000);
+        plugin.onStatChanged(new StatChanged(Skill.HITPOINTS, 1_154, 10, 10));
+        plugin.onStatChanged(new StatChanged(Skill.MINING, 50_000, 60, 60));
+        plugin.onStatChanged(new StatChanged(Skill.WOODCUTTING, 80_000, 70, 70));
+        assertTrue("delayed burst before warmup finishes must not populate XP/h",
+            plugin.getXpRates().skills().isEmpty());
+
+        // Tick 1 of synced warmup; a straggler stat packet still must not count.
+        plugin.onGameTick(new GameTick());
+        when(client.getSkillExperience(Skill.FISHING)).thenReturn(40_000);
+        plugin.onStatChanged(new StatChanged(Skill.FISHING, 40_000, 55, 55));
+        assertTrue("straggler packet during warmup must not populate XP/h",
+            plugin.getXpRates().skills().isEmpty());
+
+        // Tick 2 of synced warmup arms and seeds all skills (including level-1 skills at 0 XP).
+        plugin.onGameTick(new GameTick());
+        assertTrue(plugin.getXpRates().skills().isEmpty());
+
+        // Real XP drops after warmup count immediately, including a level-1 skill going from 0 to positive.
+        plugin.onStatChanged(new StatChanged(Skill.MINING, 50_035, 60, 60));
+        plugin.onStatChanged(new StatChanged(Skill.RUNECRAFT, 5, 1, 1));
+        assertEquals(List.of(Skill.RUNECRAFT, Skill.MINING), plugin.getXpRates().skills());
+        assertEquals(35, plugin.getXpRates().gained(Skill.MINING));
+        assertEquals(5, plugin.getXpRates().gained(Skill.RUNECRAFT));
+    }
+
+    @Test
+    public void nonLoggedInTicksDoNotArmXpTracking()
+    {
+        plugin.onGameStateChanged(gameState(GameState.LOGGING_IN));
+        when(client.getGameState()).thenReturn(GameState.LOADING);
+        when(client.getSkillExperience(Skill.MINING)).thenReturn(50_000);
+        plugin.onGameTick(new GameTick());
+        plugin.onGameTick(new GameTick());
+        plugin.onGameTick(new GameTick());
+
+        when(client.getGameState()).thenReturn(GameState.LOGGED_IN);
+        plugin.onGameStateChanged(gameState(GameState.LOGGED_IN));
+        plugin.onStatChanged(new StatChanged(Skill.MINING, 50_000, 60, 60));
+        plugin.onGameTick(new GameTick());
+        plugin.onStatChanged(new StatChanged(Skill.WOODCUTTING, 20_000, 40, 40));
+        assertTrue(plugin.getXpRates().skills().isEmpty());
+
+        plugin.onGameTick(new GameTick());
+        plugin.onStatChanged(new StatChanged(Skill.MINING, 50_035, 60, 60));
+        assertEquals(List.of(Skill.MINING), plugin.getXpRates().skills());
+        assertEquals(35, plugin.getXpRates().gained(Skill.MINING));
+    }
+
+    @Test
+    public void reconnectSuppressesStatBurstWithoutRefreshingIdleTimestamp()
+    {
+        plugin.getXpRates().gain(Skill.MINING, 35, 0);
+        when(config.xpDropAfterMinutes()).thenReturn(0);
+
+        plugin.onGameStateChanged(gameState(GameState.CONNECTION_LOST));
+        plugin.onGameStateChanged(gameState(GameState.LOGGED_IN));
+        plugin.onGameTick(new GameTick());
+        when(client.getSkillExperience(Skill.HITPOINTS)).thenReturn(1_154);
+        when(client.getSkillExperience(Skill.MINING)).thenReturn(50_000);
+        plugin.onStatChanged(new StatChanged(Skill.HITPOINTS, 1_154, 10, 10));
+        plugin.onStatChanged(new StatChanged(Skill.MINING, 50_000, 60, 60));
+
+        assertEquals(List.of(Skill.MINING), plugin.getXpRates().skills());
+        assertEquals(35, plugin.getXpRates().gained(Skill.MINING));
+
+        // Idle timestamp was not refreshed by the reconnect burst, so Drop After still prunes it.
+        when(config.xpDropAfterMinutes()).thenReturn(30);
+        plugin.onGameTick(new GameTick());
+        assertTrue(plugin.getXpRates().skills().isEmpty());
+    }
+
+    @Test
+    public void loadingScreenDuringPlayKeepsXpTrackingArmed()
+    {
+        when(client.getSkillExperience(Skill.MAGIC)).thenReturn(10_000);
+        plugin.onGameTick(new GameTick());
+        plugin.onGameTick(new GameTick());
+
+        plugin.onGameStateChanged(gameState(GameState.LOADING));
+        plugin.onGameStateChanged(gameState(GameState.LOGGED_IN));
+        plugin.onStatChanged(new StatChanged(Skill.MAGIC, 10_055, 50, 50));
+
+        assertEquals(List.of(Skill.MAGIC), plugin.getXpRates().skills());
+        assertEquals(55, plugin.getXpRates().gained(Skill.MAGIC));
+    }
+
+    @Test
     public void eachTickDropsASkillWithNoXpDropForDropAfterEvenUnderTheMasterSwitch()
     {
         when(config.masterSwitch()).thenReturn(false);
@@ -232,9 +358,23 @@ public class ConstsExpPluginTest
         plugin.onGameTick(new GameTick());
         assertEquals("0: never", List.of(Skill.MINING), plugin.getXpRates().skills());
 
-        when(config.xpDropAfterMinutes()).thenReturn(60);
+        when(config.xpDropAfterMinutes()).thenReturn(30);
         plugin.onGameTick(new GameTick());
         assertTrue(plugin.getXpRates().skills().isEmpty());
+    }
+
+    @Test
+    public void xpDropAfterDefaultsToThirtyMinutes()
+    {
+        ConstsExpConfig defaults = new ConstsExpConfig() {};
+        assertEquals(30, defaults.xpDropAfterMinutes());
+
+        long now = System.currentTimeMillis();
+        plugin.getXpRates().gain(Skill.MINING, 35, now - 31 * 60_000L);
+        plugin.getXpRates().gain(Skill.FISHING, 35, now - 29 * 60_000L);
+        when(config.xpDropAfterMinutes()).thenReturn(defaults.xpDropAfterMinutes());
+        plugin.onGameTick(new GameTick());
+        assertEquals(List.of(Skill.FISHING), plugin.getXpRates().skills());
     }
 
     // Tick pendulum
@@ -398,6 +538,26 @@ public class ConstsExpPluginTest
         when(config.idleRequireNoAnimation()).thenReturn(false);
         when(player.getAnimation()).thenReturn(867);
         assertFalse("Custom with Suppress While Animating off doesn't hold it", plugin.isIdleHeldByAnimation());
+    }
+
+    @Test
+    public void repeatingAnimationShouldPauseIdleClockWhenHeldByPresetOrConfig() throws Exception
+    {
+        when(config.preset()).thenReturn(Preset.WOODCUTTING);
+        when(player.getAnimation()).thenReturn(867); // chopping
+        setField("lastPlayerAnimation", 867);
+        setField("lastActivityMillis", System.currentTimeMillis() - 30_000L);
+
+        invokePrivate("updateActivityFromHybridSignals");
+        assertTrue("repeating animation under a preset keeps the idle clock paused",
+            plugin.getIdleDurationMillis() < 2_000L);
+
+        when(config.preset()).thenReturn(Preset.CUSTOM);
+        when(config.idleRequireNoAnimation()).thenReturn(false);
+        setField("lastActivityMillis", System.currentTimeMillis() - 30_000L);
+        invokePrivate("updateActivityFromHybridSignals");
+        assertTrue("Custom with Suppress While Animating off lets the idle clock run on a repeating animation",
+            plugin.getIdleDurationMillis() >= 25_000L);
     }
 
     @Test
@@ -1427,6 +1587,62 @@ public class ConstsExpPluginTest
         GameObject object = mock(GameObject.class);
         when(object.getId()).thenReturn(id);
         return object;
+    }
+
+    @Test
+    public void externalSoundMuteShouldSilenceBeepsAndRestoreWhenUnmuted() throws Exception
+    {
+        runOnClientThread();
+        when(config.enableAllSoundAlerts()).thenReturn(true);
+        when(config.alertSound()).thenReturn(AlertSound.COINS);
+        when(config.soundVolume()).thenReturn(96);
+
+        plugin.setExternalSoundMuted(true);
+        assertTrue(plugin.isExternalSoundMuted());
+        invokePrivate("beep");
+        verify(client, never()).playSoundEffect(anyInt(), anyInt());
+
+        plugin.setExternalSoundMuted(false);
+        assertFalse(plugin.isExternalSoundMuted());
+        invokePrivate("beep");
+        verify(client).playSoundEffect(SoundEffectID.GE_COIN_TINKLE, 96);
+    }
+
+    @Test
+    public void activeAlertLabelShouldTrackFiringAlertsAndClearOnInteractionOrLogout() throws Exception
+    {
+        when(client.getGameState()).thenReturn(GameState.LOGGED_IN);
+        when(config.enableHealthAlert()).thenReturn(true);
+        when(config.healthThreshold()).thenReturn(50);
+        when(config.enableTimerAlert()).thenReturn(true);
+        when(client.getBoostedSkillLevel(Skill.HITPOINTS)).thenReturn(99);
+
+        assertFalse(plugin.isAnyAlertFiring());
+        assertNull(plugin.getActiveAlertLabel());
+
+        // Trigger Health loop alert
+        when(client.getBoostedSkillLevel(Skill.HITPOINTS)).thenReturn(10);
+        invokePrivate("evaluateAlerts");
+        assertTrue(plugin.isAnyAlertFiring());
+        assertEquals("Low HP", plugin.getActiveAlertLabel());
+
+        // User interaction silences click-dismissible alert during pause window
+        invokePrivate("onUserInteraction");
+        assertFalse(plugin.isAnyAlertFiring());
+        assertNull(plugin.getActiveAlertLabel());
+
+        // Clear pause and recover HP, then expire aggro
+        setField("alertsPausedUntilMillis", 0L);
+        when(client.getBoostedSkillLevel(Skill.HITPOINTS)).thenReturn(99);
+        invokePrivate("evaluateAlerts");
+        setField("aggroExpiredAwaitingReset", true);
+        assertTrue(plugin.isAnyAlertFiring());
+        assertEquals("Aggro expired", plugin.getActiveAlertLabel());
+
+        // Logged out stops tracking
+        when(client.getGameState()).thenReturn(GameState.LOGIN_SCREEN);
+        assertFalse(plugin.isAnyAlertFiring());
+        assertNull(plugin.getActiveAlertLabel());
     }
 
     private void runClientThreadNow() throws Exception

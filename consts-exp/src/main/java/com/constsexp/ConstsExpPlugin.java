@@ -88,6 +88,8 @@ public class ConstsExpPlugin extends Plugin
     private static final long AGGRO_FLASH_WINDOW_MS = 1500L;
     private static final long BURST_FLASH_WINDOW_MS = 1500L;
     private static final long BURST_PANEL_WINDOW_MS = BURST_FLASH_WINDOW_MS * 10L;
+    // Matches RuneLite's XpTrackerPlugin: wait two LOGGED_IN ticks after login/hop/reconnect so UPDATE_STAT finishes.
+    private static final int XP_WARMUP_TICKS = 2;
     // A Forestry event whose markers all vanished this recently is the same event coming back (a sapling withering,
     // a loading screen), not a new one.
     static final long FORESTRY_REARM_MS = 30_000L;
@@ -193,6 +195,7 @@ public class ConstsExpPlugin extends Plugin
     private volatile ScheduledFuture<?> aggroFuture;
 
     private volatile boolean sessionActive;
+    private volatile boolean externalSoundMuted;
     private volatile long startupDelayUntilMillis;
     private volatile long alertsPausedUntilMillis;
     private volatile long lastUserInteractionMillis = System.currentTimeMillis();
@@ -211,9 +214,8 @@ public class ConstsExpPlugin extends Plugin
     private final GuardLures guardLures = new GuardLures();
     private volatile boolean guardLuresShown;
     private final XpRates xpRates = new XpRates();
-    // False from a login or hop until its first tick: until then the client's XP may still read 0, so the login's
-    // StatChanged burst would look like drops.
-    private boolean xpArmed;
+    // Remaining LOGGED_IN ticks before StatChanged counts as XP drops; armed when 0.
+    private int xpWarmupTicks = XP_WARMUP_TICKS;
     // The world the pendulum has its player count and region from; -1 until the world list has it.
     private int pendulumWorld = -1;
     private volatile long nextAggroAlertMillis;
@@ -263,6 +265,7 @@ public class ConstsExpPlugin extends Plugin
         // Index 0 sees clicks before any other listener can consume them.
         mouseManager.registerMouseListener(0, clickListener);
         startupDelayUntilMillis = System.currentTimeMillis() + Math.max(0, config.startupDelayMs());
+        xpWarmupTicks = XP_WARMUP_TICKS;
         followStayLoggedIn();
         clientThread.invokeLater(() ->
         {
@@ -319,7 +322,7 @@ public class ConstsExpPlugin extends Plugin
         xpRates.clear();
         guardLures.clear();
         guardLuresShown = false;
-        xpArmed = false;
+        xpWarmupTicks = XP_WARMUP_TICKS;
     }
 
     @Subscribe
@@ -328,9 +331,9 @@ public class ConstsExpPlugin extends Plugin
         GameState state = event.getGameState();
         followAggroAreaAcrossLogins(state);
         treeTimer.onGameStateChanged(state);
-        if (state == GameState.LOGIN_SCREEN)
+        if (state == GameState.LOGIN_SCREEN || state == GameState.LOGGING_IN)
         {
-            // Logged out: XP/h starts again at the next login, on whichever account. Hops and loading keep it.
+            // Logged out or starting a new login: XP/h starts empty until real XP is earned. Hops and loading keep it.
             xpRates.clear();
         }
         if (state == GameState.LOGIN_SCREEN || state == GameState.HOPPING)
@@ -339,9 +342,9 @@ public class ConstsExpPlugin extends Plugin
             guardLures.clear();
             guardLuresShown = false;
         }
-        if (state != GameState.LOADING)
+        if (state != GameState.LOGGED_IN && state != GameState.LOADING)
         {
-            xpArmed = false;
+            xpWarmupTicks = XP_WARMUP_TICKS;
         }
         if (state == GameState.LOGGED_IN)
         {
@@ -415,11 +418,14 @@ public class ConstsExpPlugin extends Plugin
     public void onGameTick(GameTick event)
     {
         treeTimer.onGameTick();
-        if (!xpArmed)
+        if (xpWarmupTicks > 0 && client.getGameState() == GameState.LOGGED_IN && hasSyncedSkillXp())
         {
-            // The XP the drops count from, as the client has it on the first tick.
-            seedSkillXp();
-            xpArmed = true;
+            xpWarmupTicks--;
+            if (xpWarmupTicks == 0)
+            {
+                // The XP the drops count from, once login/hop stat packets have finished syncing.
+                seedSkillXp();
+            }
         }
         xpRates.dropIdle(config.xpDropAfterMinutes() * 60_000L, System.currentTimeMillis());
         // Before the Master Switch's return, so the rows never outlive it.
@@ -708,6 +714,86 @@ public class ConstsExpPlugin extends Plugin
         return burst != null ? burst.isPanelLit(now) : isFlashing(type, now);
     }
 
+    /** True while any alert is actively firing and not silenced by a click pause. */
+    public boolean isAnyAlertFiring()
+    {
+        return getActiveAlertLabel() != null;
+    }
+
+    /** The label of the highest-priority alert firing right now, or null when none is active. */
+    public String getActiveAlertLabel()
+    {
+        if (!isTracking())
+        {
+            return null;
+        }
+
+        long now = System.currentTimeMillis();
+        for (AlertType type : AlertType.values())
+        {
+            if (isAlertActivelyFiring(type, now))
+            {
+                return activeAlertLabel(type);
+            }
+        }
+        return null;
+    }
+
+    /** Allows a local companion plugin to silence alert chimes without mutating persisted settings. */
+    public void setExternalSoundMuted(boolean muted)
+    {
+        this.externalSoundMuted = muted;
+    }
+
+    public boolean isExternalSoundMuted()
+    {
+        return externalSoundMuted;
+    }
+
+    private boolean isAlertActivelyFiring(AlertType type, long now)
+    {
+        if (isSilencedByClick(type))
+        {
+            return false;
+        }
+        BurstAlert burst = bursts.get(type);
+        return burst != null ? burst.isPanelLit(now) : isFlashing(type, now);
+    }
+
+    private String activeAlertLabel(AlertType type)
+    {
+        switch (type)
+        {
+            case HEALTH:
+                return "Low HP";
+            case PRAYER:
+                return "Low Prayer";
+            case IDLE:
+                return "Idle";
+            case AGGRO:
+                return "Aggro expired";
+            case LOGOUT:
+                return "Logout soon";
+            case POTION:
+                return "Potion expiring";
+            case RANDOM:
+                return "Random event";
+            case CANNON:
+                return "Cannon empty";
+            case INVENTORY_FULL:
+                return "Inventory full";
+            case SALVAGE:
+                return "Salvage";
+            case CARGO:
+                return "Cargo full";
+            case FORESTRY:
+                ForestryEvent event = lastForestryEvent;
+                return event != null ? "Forestry: " + event.getLabel() : "Forestry";
+            default:
+                return type.getLabel();
+        }
+    }
+
     List<Color> getCurrentFlashColors()
     {
         if (!config.enableScreenFlash() || !isTracking())
@@ -859,7 +945,7 @@ public class ConstsExpPlugin extends Plugin
 
     private void beep()
     {
-        if (config.enableAllSoundAlerts() && !isStartupDelayActive())
+        if (!externalSoundMuted && config.enableAllSoundAlerts() && !isStartupDelayActive())
         {
             playAlertSound();
         }
@@ -899,7 +985,7 @@ public class ConstsExpPlugin extends Plugin
         if (previousXp != null && currentXp > previousXp)
         {
             markActivityNow();
-            if (xpArmed)
+            if (xpWarmupTicks == 0)
             {
                 xpRates.gain(skill, currentXp - previousXp, System.currentTimeMillis());
             }
@@ -931,9 +1017,11 @@ public class ConstsExpPlugin extends Plugin
 
         playerMovingThisTick = moved;
 
-        // A repeating animation (e.g. woodcutting) only counts once; XP drops cover the rest.
+        // Pause the idle timer while animating whenever the active preset/config holds Idle on animation;
+        // otherwise a repeating animation only counts once on start and XP drops cover the rest.
         int currentAnimation = localPlayer.getAnimation();
-        if (currentAnimation != -1 && currentAnimation != lastPlayerAnimation)
+        if (currentAnimation != -1
+            && (currentPreset().holdsIdleWhileAnimating(config) || currentAnimation != lastPlayerAnimation))
         {
             active = true;
         }
@@ -964,7 +1052,22 @@ public class ConstsExpPlugin extends Plugin
             lastPlayerWorldPoint = localPlayer.getWorldLocation();
             lastPlayerAnimation = localPlayer.getAnimation();
         }
-        seedSkillXp();
+        if (xpWarmupTicks == 0)
+        {
+            seedSkillXp();
+        }
+    }
+
+    private boolean hasSyncedSkillXp()
+    {
+        for (Skill skill : Skill.values())
+        {
+            if (isTrainableSkill(skill) && client.getSkillExperience(skill) > 0)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void seedSkillXp()

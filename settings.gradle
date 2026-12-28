@@ -1,7 +1,8 @@
-rootProject.name = 'consts-osrs'
+rootProject.name = 'const-athena-osrs'
 
 include 'consts-exp'
 include 'consts-destination'
 include 'consts-leaderboard'
 include 'consts-world'
 include 'consts-models'
+include 'consts-owo-bridge'
