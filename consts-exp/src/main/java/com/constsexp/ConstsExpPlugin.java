@@ -400,7 +400,12 @@ public class ConstsExpPlugin extends Plugin
     // Stay Logged In is the Master Switch's exception: it isn't an alert, so it holds either way.
     private void followStayLoggedIn()
     {
-        setGameLogoutMinutes(config.stayLoggedIn() ? STAY_LOGGED_IN_MINUTES : GAME_LOGOUT_MINUTES);
+        setGameLogoutMinutes(targetGameLogoutMinutes());
+    }
+
+    private int targetGameLogoutMinutes()
+    {
+        return config.stayLoggedIn() ? STAY_LOGGED_IN_MINUTES : GAME_LOGOUT_MINUTES;
     }
 
     private void setGameLogoutMinutes(int minutes)
@@ -1448,7 +1453,10 @@ public class ConstsExpPlugin extends Plugin
 
     long getLogoutTimerRemainingMillis()
     {
-        long gameLogoutMillis = (long) client.getIdleTimeout() * Constants.CLIENT_TICK_LENGTH;
+        int idleTimeoutTicks = client.getIdleTimeout();
+        long gameLogoutMillis = idleTimeoutTicks > 0
+            ? (long) idleTimeoutTicks * Constants.CLIENT_TICK_LENGTH
+            : TimeUnit.MINUTES.toMillis(targetGameLogoutMinutes());
         return Math.max(0L, gameLogoutMillis - getMillisSinceUserInteraction());
     }
 

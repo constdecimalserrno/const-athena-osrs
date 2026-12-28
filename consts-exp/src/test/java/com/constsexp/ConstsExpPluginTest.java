@@ -119,6 +119,7 @@ public class ConstsExpPluginTest
         when(config.enablePotionExpiryAlert()).thenReturn(true);
         when(config.interactionPauseMs()).thenReturn(3000);
         when(config.logoutWarningMs()).thenReturn(1_440_000);
+        when(config.stayLoggedIn()).thenReturn(true);
         when(client.getIdleTimeout()).thenReturn(75_000);
         when(client.getGameState()).thenReturn(GameState.LOGGED_IN);
         when(client.getLocalPlayer()).thenReturn(player);
@@ -1395,7 +1396,69 @@ public class ConstsExpPluginTest
         when(client.getIdleTimeout()).thenReturn(15_000);
         setField("lastUserInteractionMillis", System.currentTimeMillis());
 
-        assertTrue(plugin.getLogoutTimerRemainingMillis() <= TimeUnit.MINUTES.toMillis(5L));
+        long remaining = plugin.getLogoutTimerRemainingMillis();
+
+        assertTrue(remaining >= TimeUnit.MINUTES.toMillis(4L) + TimeUnit.SECONDS.toMillis(55L));
+        assertTrue(remaining <= TimeUnit.MINUTES.toMillis(5L));
+    }
+
+    @Test
+    public void logoutTimerFallsBackToConfiguredTimeoutWhenClientIdleTimeoutIsNonPositive() throws Exception
+    {
+        setField("lastUserInteractionMillis", System.currentTimeMillis());
+
+        when(client.getIdleTimeout()).thenReturn(0);
+        when(config.stayLoggedIn()).thenReturn(true);
+        long stayLoggedInRemaining = plugin.getLogoutTimerRemainingMillis();
+        assertTrue(stayLoggedInRemaining >= TimeUnit.MINUTES.toMillis(24L) + TimeUnit.SECONDS.toMillis(55L));
+        assertTrue(stayLoggedInRemaining <= TimeUnit.MINUTES.toMillis(25L));
+
+        when(client.getIdleTimeout()).thenReturn(-1);
+        when(config.stayLoggedIn()).thenReturn(false);
+        long gameDefaultRemaining = plugin.getLogoutTimerRemainingMillis();
+        assertTrue(gameDefaultRemaining >= TimeUnit.MINUTES.toMillis(4L) + TimeUnit.SECONDS.toMillis(55L));
+        assertTrue(gameDefaultRemaining <= TimeUnit.MINUTES.toMillis(5L));
+    }
+
+    @Test
+    public void stayLoggedInAppliesOnStartUpAndRestoresFiveMinutesOnShutDownEvenWithMasterSwitchOff() throws Exception
+    {
+        when(config.masterSwitch()).thenReturn(false);
+        when(config.stayLoggedIn()).thenReturn(true);
+        setField("overlayManager", mock(OverlayManager.class));
+        setField("mouseManager", mock(MouseManager.class));
+        setField("clientToolbar", mock(ClientToolbar.class));
+        setField("eventBus", mock(EventBus.class));
+        setField("colorPickerManager", mock(ColorPickerManager.class));
+        when(configManager.getConfigDescriptor(any())).thenReturn(
+            new ConfigDescriptor(ConstsExpConfig.class.getAnnotation(ConfigGroup.class), List.of(), List.of()));
+        when(client.getGameState()).thenReturn(GameState.LOGIN_SCREEN);
+
+        plugin.startUp();
+        verify(client).setIdleTimeout(75_000);
+
+        plugin.shutDown();
+        verify(client).setIdleTimeout(15_000);
+    }
+
+    @Test
+    public void stayLoggedInConfigChangeUpdatesTimeoutEvenWithMasterSwitchOff() throws Exception
+    {
+        when(config.masterSwitch()).thenReturn(false);
+
+        when(config.stayLoggedIn()).thenReturn(false);
+        plugin.onConfigChanged(stayLoggedInChange("true", "false"));
+        verify(client).setIdleTimeout(15_000);
+
+        when(config.stayLoggedIn()).thenReturn(true);
+        plugin.onConfigChanged(stayLoggedInChange("false", "true"));
+        verify(client).setIdleTimeout(75_000);
+    }
+
+    @Test
+    public void logoutTooltipDoesNotHardcodeTwentyFiveMinutes()
+    {
+        assertFalse(AlertType.LOGOUT.getDescription().contains("25"));
     }
 
     // Master Switch
@@ -1669,6 +1732,16 @@ public class ConstsExpPluginTest
         ConfigChanged changed = new ConfigChanged();
         changed.setGroup(ConstsExpConfig.GROUP);
         changed.setKey("gotrAutopilot");
+        changed.setOldValue(from);
+        changed.setNewValue(to);
+        return changed;
+    }
+
+    private static ConfigChanged stayLoggedInChange(String from, String to)
+    {
+        ConfigChanged changed = new ConfigChanged();
+        changed.setGroup(ConstsExpConfig.GROUP);
+        changed.setKey("stayLoggedIn");
         changed.setOldValue(from);
         changed.setNewValue(to);
         return changed;

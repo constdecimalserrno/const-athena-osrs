@@ -75,7 +75,7 @@ Every alert's section has the same items in the same order: **Enabled** (read on
 
 "A click" means with **Dismiss on Click** on. **Give Up After** (General → Timing, `2 min`) ends a one-off alert nobody clicks away.
 
-**Stay Logged In 25 Min** (General → Timing, on by default) stretches the game's logout from 5 minutes without a click or key press to 25, the most it allows, as RuneLite's Logout Timer does, so you can turn that plugin off. Logout's warning comes at 24 minutes. Its countdown in the status panel follows whichever logout is set.
+**Stay Logged In 25 Min** (General → Timing, on by default) stretches the game's logout from 5 minutes without a click or key press to 25, the most it allows, as RuneLite's Logout Timer does, so you can turn that plugin off. It holds even with the Master Switch off, and puts the game's 5 minutes back when turned off or when the plugin shuts down. Logout's warning comes at 24 minutes. Its countdown in the status panel follows whichever logout is set.
 
 ### Aggro area
 

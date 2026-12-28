@@ -23,7 +23,7 @@ enum AlertType
         + " it.",
         ConstsExpConfig::enableTimerAlert, ConstsExpConfig::timerFlashColor,
         ConstsExpConfig::aggroDismissOnClick),
-    LOGOUT("Logout", "Time until the 25-minute inactivity logout. Clicks and keys reset it.",
+    LOGOUT("Logout", "Time until the inactivity logout. Clicks and keys reset it.",
         ConstsExpConfig::enableLogoutWarning, ConstsExpConfig::logoutWarningFlashColor,
         config -> true),
     POTION("Potion", "Lights up when a potion or effect is about to expire.",
