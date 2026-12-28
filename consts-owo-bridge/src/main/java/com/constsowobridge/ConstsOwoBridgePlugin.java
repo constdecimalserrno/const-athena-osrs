@@ -14,6 +14,7 @@ import java.awt.event.AWTEventListener;
 import java.awt.event.MouseEvent;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Collection;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.Executors;
@@ -727,7 +728,12 @@ public class ConstsOwoBridgePlugin extends Plugin
         {
             return false;
         }
-        for (Plugin plugin : pluginManager.getPlugins())
+        Collection<Plugin> plugins = pluginManager.getPlugins();
+        if (plugins == null)
+        {
+            return false;
+        }
+        for (Plugin plugin : plugins)
         {
             if (plugin != null
                 && OWO_OSRS_BRIDGE_CLASS.equals(plugin.getClass().getName())
