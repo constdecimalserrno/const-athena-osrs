@@ -20,6 +20,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 import javax.inject.Inject;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
@@ -36,6 +39,7 @@ import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.EventBus;
 import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.ConfigChanged;
+import net.runelite.client.events.PluginChanged;
 import net.runelite.client.input.MouseAdapter;
 import net.runelite.client.input.MouseListener;
 import net.runelite.client.input.MouseManager;
@@ -60,6 +64,7 @@ import org.slf4j.LoggerFactory;
 public class ConstsOwoBridgePlugin extends Plugin
 {
     static final String NAME = "consts-OwO-Bridge";
+    static final String OWO_OSRS_BRIDGE_CLASS = "dev.owo.osrs.OwoOsrsBridgePlugin";
     static final String DESCRIPTION = "Connects RuneLite to a local OwO Mux instance for sidebar status, chime handoff, and pixel-locked pane docking";
     static final String ABOUT_TITLE = "About OwO Mux";
     static final String ABOUT_BODY = "OwO Mux is a native macOS desktop cockpit for running parallel AI coding agents and terminal sessions in one window. With this bridge enabled, RuneLite appears as a sidebar session in OwO Mux, surfaces consts-EXP alerts and logged-out status, hands off alert chimes while connected, and docks cleanly into the center stage pane.";
@@ -95,7 +100,9 @@ public class ConstsOwoBridgePlugin extends Plugin
     private ConfigSidePanel configPanel;
     private NavigationButton navButton;
 
-    private final OwOMuxClient muxClient = new OwOMuxClient();
+    private final OwOMuxClient muxClient;
+    private final Supplier<JFrame> mainFrameSupplier;
+    private final BiConsumer<Supplier<JFrame>, StageDockController.DockAction> mainDockActionDispatcher;
     private final OwOMuxStateMapper.Deduplicator deduplicator = new OwOMuxStateMapper.Deduplicator();
 
     private volatile ScheduledExecutorService executor;
@@ -104,6 +111,10 @@ public class ConstsOwoBridgePlugin extends Plugin
 
     // Guarded by bridgeLock so connect, disconnect, watch-stage EOF, and JVM shutdown never race.
     private final Object bridgeLock = new Object();
+    private final Object muteLock = new Object();
+    private ConstsExpPlugin mutedConstsExpInstance;
+    private volatile boolean windowDockedByBridge;
+    private final AtomicBoolean yieldedLogged = new AtomicBoolean(false);
     private volatile boolean started;
     private volatile Path activeSocket;
     private volatile long activeSessionId = -1L;
@@ -128,6 +139,29 @@ public class ConstsOwoBridgePlugin extends Plugin
         }
     };
 
+    public ConstsOwoBridgePlugin()
+    {
+        this(new OwOMuxClient(), null, null);
+    }
+
+    ConstsOwoBridgePlugin(
+        OwOMuxClient muxClient,
+        Supplier<JFrame> mainFrameSupplier,
+        BiConsumer<Supplier<JFrame>, StageDockController.DockAction> mainDockActionDispatcher)
+    {
+        this.muxClient = muxClient != null ? muxClient : new OwOMuxClient();
+        this.mainFrameSupplier = mainFrameSupplier != null ? mainFrameSupplier : this::resolveRuneLiteFrame;
+        this.mainDockActionDispatcher = mainDockActionDispatcher != null
+            ? mainDockActionDispatcher
+            : (supplier, action) -> SwingUtilities.invokeLater(() ->
+            {
+                if (!isYieldedToOwoOsrsBridge())
+                {
+                    applyDockActionOnEdt(supplier.get(), action);
+                }
+            });
+    }
+
     @Provides
     ConstsOwoBridgeConfig provideConfig(ConfigManager configManager)
     {
@@ -138,6 +172,7 @@ public class ConstsOwoBridgePlugin extends Plugin
     protected void startUp()
     {
         started = true;
+        yieldedLogged.set(false);
         configPanel = sidePanel(configManager, colorPickerManager, config, this);
         eventBus.register(configPanel);
         navButton = NavigationButton.builder()
@@ -160,7 +195,7 @@ public class ConstsOwoBridgePlugin extends Plugin
             () -> activeSocket,
             () -> config.dockToTerminalPane(),
             () -> config.sessionFolder(),
-            this::resolveRuneLiteFrame,
+            mainFrameSupplier,
             ConstsOwoBridgePlugin::applyDockActionToFrame,
             frame -> SwingUtilities.invokeLater(frame::dispose),
             ViewerWindowDockManager.DEFAULT_DISPOSE_GRACE_MS);
@@ -176,7 +211,7 @@ public class ConstsOwoBridgePlugin extends Plugin
             log.debug("JVM already shutting down; skipping shutdown hook registration");
         }
 
-        if (config.enableBridge())
+        if (!isYieldedToOwoOsrsBridge() && config.enableBridge())
         {
             executor.execute(this::connectIfNeeded);
         }
@@ -240,10 +275,15 @@ public class ConstsOwoBridgePlugin extends Plugin
         mouseManager.unregisterMouseListener(interactionListener);
         unregisterViewerWindowListener();
         removeShutdownHook();
-        disconnectAndReleaseSession();
-        releaseWindowAlwaysOnTop();
-        setConstsExpSoundMuted(false);
+        boolean yielded = isOwoOsrsBridgeActive(pluginManager);
+        disconnectAndReleaseSession(yielded);
+        if (!yielded)
+        {
+            releaseWindowAlwaysOnTop();
+            restoreConstsExpSoundMuteIfOwned();
+        }
         viewerDockManager = null;
+        yieldedLogged.set(false);
 
         ScheduledExecutorService exec = executor;
         executor = null;
@@ -272,6 +312,38 @@ public class ConstsOwoBridgePlugin extends Plugin
     }
 
     @Subscribe
+    public void onPluginChanged(PluginChanged event)
+    {
+        if (event == null || event.getPlugin() == null
+            || !OWO_OSRS_BRIDGE_CLASS.equals(event.getPlugin().getClass().getName()))
+        {
+            return;
+        }
+        ScheduledExecutorService exec = executor;
+        if (exec == null || exec.isShutdown())
+        {
+            return;
+        }
+        if (event.isLoaded() || isOwoOsrsBridgeActive(pluginManager))
+        {
+            logYieldOnce();
+            exec.execute(() -> disconnectAndReleaseSession(true));
+        }
+        else
+        {
+            if (yieldedLogged.compareAndSet(true, false))
+            {
+                log.info("{} stopped; resuming {}", OWO_OSRS_BRIDGE_CLASS, NAME);
+            }
+            if (started && config.enableBridge())
+            {
+                resetReconnectBackoff();
+                exec.execute(this::connectIfNeeded);
+            }
+        }
+    }
+
+    @Subscribe
     public void onConfigChanged(ConfigChanged event)
     {
         if (!ConstsOwoBridgeConfig.GROUP.equals(event.getGroup()))
@@ -290,15 +362,22 @@ public class ConstsOwoBridgePlugin extends Plugin
         {
             if (config.enableBridge())
             {
-                resetReconnectBackoff();
-                exec.execute(this::connectIfNeeded);
+                if (!isYieldedToOwoOsrsBridge())
+                {
+                    resetReconnectBackoff();
+                    exec.execute(this::connectIfNeeded);
+                }
             }
             else
             {
                 exec.execute(() ->
                 {
-                    disconnectAndReleaseSession();
-                    releaseWindowAlwaysOnTop();
+                    boolean yielded = isYieldedToOwoOsrsBridge();
+                    disconnectAndReleaseSession(yielded);
+                    if (!yielded)
+                    {
+                        releaseWindowAlwaysOnTop();
+                    }
                 });
             }
         }
@@ -308,6 +387,10 @@ public class ConstsOwoBridgePlugin extends Plugin
         }
         else if (ConstsOwoBridgeConfig.DOCK_TO_PANE_KEY.equals(key))
         {
+            if (isYieldedToOwoOsrsBridge())
+            {
+                return;
+            }
             boolean dockEnabled = config.dockToTerminalPane();
             if (!dockEnabled)
             {
@@ -331,11 +414,16 @@ public class ConstsOwoBridgePlugin extends Plugin
             || ConstsOwoBridgeConfig.SESSION_FOLDER_KEY.equals(key)
             || ConstsOwoBridgeConfig.OWO_MUX_BIN_KEY.equals(key))
         {
+            if (isYieldedToOwoOsrsBridge())
+            {
+                return;
+            }
             resetReconnectBackoff();
             exec.execute(() ->
             {
-                disconnectAndReleaseSession();
-                if (config.enableBridge())
+                boolean yielded = isYieldedToOwoOsrsBridge();
+                disconnectAndReleaseSession(yielded);
+                if (!yielded && config.enableBridge())
                 {
                     connectIfNeeded();
                 }
@@ -358,7 +446,7 @@ public class ConstsOwoBridgePlugin extends Plugin
 
     private void connectIfNeeded()
     {
-        if (!started || !config.enableBridge() || isConnected())
+        if (!started || !config.enableBridge() || isConnected() || isYieldedToOwoOsrsBridge())
         {
             return;
         }
@@ -402,7 +490,7 @@ public class ConstsOwoBridgePlugin extends Plugin
         boolean logAtInfo;
         synchronized (bridgeLock)
         {
-            if (!started || !config.enableBridge())
+            if (!started || !config.enableBridge() || isYieldedToOwoOsrsBridge())
             {
                 watcher.close();
                 muxClient.releaseApp(socket, sessionId);
@@ -436,10 +524,19 @@ public class ConstsOwoBridgePlugin extends Plugin
         }
     }
 
-    private void onStageSnapshot(long expectedSessionId, StageDockController.StageSnapshot snapshot)
+    void onStageSnapshot(long expectedSessionId, StageDockController.StageSnapshot snapshot)
     {
         if (!started || activeSessionId != expectedSessionId)
         {
+            return;
+        }
+        if (isYieldedToOwoOsrsBridge())
+        {
+            ScheduledExecutorService exec = executor;
+            if (exec != null && !exec.isShutdown())
+            {
+                exec.execute(() -> disconnectAndReleaseSession(true));
+            }
             return;
         }
         resetReconnectBackoff();
@@ -482,16 +579,23 @@ public class ConstsOwoBridgePlugin extends Plugin
             {
                 manager.releaseAll(null, false);
             }
-            setConstsExpSoundMuted(false);
-            releaseWindowAlwaysOnTop();
-            if (started && config.enableBridge())
+            if (isYieldedToOwoOsrsBridge())
             {
-                scheduleReconnect();
+                clearOwnershipWithoutMutating();
+            }
+            else
+            {
+                restoreConstsExpSoundMuteIfOwned();
+                releaseWindowAlwaysOnTop();
+                if (started && config.enableBridge())
+                {
+                    scheduleReconnect();
+                }
             }
         }
     }
 
-    private void disconnectAndReleaseSession()
+    private void disconnectAndReleaseSession(boolean yieldingToOtherBridge)
     {
         Path socketToRelease;
         long sessionIdToRelease;
@@ -514,7 +618,14 @@ public class ConstsOwoBridgePlugin extends Plugin
         {
             manager.releaseAll(socketToRelease, true);
         }
-        setConstsExpSoundMuted(false);
+        if (yieldingToOtherBridge || isYieldedToOwoOsrsBridge())
+        {
+            clearOwnershipWithoutMutating();
+        }
+        else
+        {
+            restoreConstsExpSoundMuteIfOwned();
+        }
         if (socketToRelease != null && sessionIdToRelease > 0L)
         {
             muxClient.releaseApp(socketToRelease, sessionIdToRelease);
@@ -524,7 +635,7 @@ public class ConstsOwoBridgePlugin extends Plugin
     private void cleanupOnJvmShutdown()
     {
         started = false;
-        disconnectAndReleaseSession();
+        disconnectAndReleaseSession(isOwoOsrsBridgeActive(pluginManager));
     }
 
     private void closeWatcherLocked()
@@ -539,7 +650,7 @@ public class ConstsOwoBridgePlugin extends Plugin
     private void scheduleReconnect()
     {
         ScheduledExecutorService exec = executor;
-        if (!started || !config.enableBridge() || exec == null || exec.isShutdown())
+        if (!started || !config.enableBridge() || isYieldedToOwoOsrsBridge() || exec == null || exec.isShutdown())
         {
             return;
         }
@@ -584,6 +695,11 @@ public class ConstsOwoBridgePlugin extends Plugin
         {
             return;
         }
+        if (isYieldedToOwoOsrsBridge())
+        {
+            disconnectAndReleaseSession(true);
+            return;
+        }
 
         syncChimeMute();
 
@@ -605,18 +721,104 @@ public class ConstsOwoBridgePlugin extends Plugin
         }
     }
 
-    private void syncChimeMute()
+    static boolean isOwoOsrsBridgeActive(PluginManager pluginManager)
     {
-        setConstsExpSoundMuted(isConnected() && config.muteChimesWhenConnected());
+        if (pluginManager == null)
+        {
+            return false;
+        }
+        for (Plugin plugin : pluginManager.getPlugins())
+        {
+            if (plugin != null
+                && OWO_OSRS_BRIDGE_CLASS.equals(plugin.getClass().getName())
+                && (pluginManager.isPluginEnabled(plugin) || pluginManager.isPluginActive(plugin)))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
-    private void setConstsExpSoundMuted(boolean muted)
+    private boolean isYieldedToOwoOsrsBridge()
     {
-        ConstsExpPlugin constsExp = findConstsExpPlugin();
-        if (constsExp != null)
+        if (isOwoOsrsBridgeActive(pluginManager))
         {
-            constsExp.setExternalSoundMuted(muted);
+            logYieldOnce();
+            return true;
         }
+        yieldedLogged.set(false);
+        return false;
+    }
+
+    private void logYieldOnce()
+    {
+        if (yieldedLogged.compareAndSet(false, true))
+        {
+            log.info("Detected {}; {} yielding JFrame docking and consts-EXP chime control",
+                OWO_OSRS_BRIDGE_CLASS, NAME);
+        }
+    }
+
+    private void syncChimeMute()
+    {
+        synchronized (muteLock)
+        {
+            if (isYieldedToOwoOsrsBridge())
+            {
+                mutedConstsExpInstance = null;
+                return;
+            }
+            boolean shouldMute = isConnected() && config.muteChimesWhenConnected();
+            ConstsExpPlugin constsExp = findConstsExpPlugin();
+            if (shouldMute)
+            {
+                if (constsExp == null)
+                {
+                    return;
+                }
+                if (mutedConstsExpInstance == constsExp)
+                {
+                    if (!constsExp.isExternalSoundMuted())
+                    {
+                        constsExp.setExternalSoundMuted(true);
+                    }
+                }
+                else if (!constsExp.isExternalSoundMuted())
+                {
+                    constsExp.setExternalSoundMuted(true);
+                    mutedConstsExpInstance = constsExp;
+                }
+            }
+            else if (mutedConstsExpInstance != null)
+            {
+                ConstsExpPlugin owned = mutedConstsExpInstance;
+                mutedConstsExpInstance = null;
+                owned.setExternalSoundMuted(false);
+            }
+        }
+    }
+
+    private void restoreConstsExpSoundMuteIfOwned()
+    {
+        synchronized (muteLock)
+        {
+            ConstsExpPlugin owned = mutedConstsExpInstance;
+            mutedConstsExpInstance = null;
+            if (owned == null || isYieldedToOwoOsrsBridge())
+            {
+                return;
+            }
+            owned.setExternalSoundMuted(false);
+        }
+    }
+
+    private void clearOwnershipWithoutMutating()
+    {
+        synchronized (muteLock)
+        {
+            mutedConstsExpInstance = null;
+        }
+        windowDockedByBridge = false;
     }
 
     private ConstsExpPlugin findConstsExpPlugin()
@@ -637,11 +839,21 @@ public class ConstsOwoBridgePlugin extends Plugin
 
     private void applyDockAction(StageDockController.DockAction action)
     {
-        if (action == null || action.getKind() == StageDockController.DockAction.Kind.NONE)
+        if (action == null || action.getKind() == StageDockController.DockAction.Kind.NONE
+            || isYieldedToOwoOsrsBridge())
         {
             return;
         }
-        SwingUtilities.invokeLater(() -> applyDockActionOnEdt(resolveRuneLiteFrame(), action));
+        if (action.getKind() == StageDockController.DockAction.Kind.DOCK_FRONT)
+        {
+            windowDockedByBridge = true;
+        }
+        else if (action.getKind() == StageDockController.DockAction.Kind.PARK_BACK
+            || action.getKind() == StageDockController.DockAction.Kind.RELEASE_TOP)
+        {
+            windowDockedByBridge = false;
+        }
+        mainDockActionDispatcher.accept(mainFrameSupplier, action);
     }
 
     static void applyDockActionToFrame(JFrame frame, StageDockController.DockAction action)
@@ -653,7 +865,7 @@ public class ConstsOwoBridgePlugin extends Plugin
         SwingUtilities.invokeLater(() -> applyDockActionOnEdt(frame, action));
     }
 
-    private static void applyDockActionOnEdt(JFrame frame, StageDockController.DockAction action)
+    static void applyDockActionOnEdt(JFrame frame, StageDockController.DockAction action)
     {
         if (frame == null || !frame.isDisplayable())
         {
@@ -736,6 +948,11 @@ public class ConstsOwoBridgePlugin extends Plugin
 
     private void releaseWindowAlwaysOnTop()
     {
+        if (!windowDockedByBridge || isYieldedToOwoOsrsBridge())
+        {
+            windowDockedByBridge = false;
+            return;
+        }
         applyDockAction(StageDockController.DockAction.releaseTop());
     }
 
