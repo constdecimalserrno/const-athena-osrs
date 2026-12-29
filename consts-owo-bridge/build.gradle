@@ -1,5 +1,5 @@
 // Plugin-specific config; shared config comes from the root build.gradle
-version = '1.0.0'
+version = '1.0.1'
 
 dependencies {
     implementation project(':consts-exp')

@@ -1,5 +1,5 @@
 // Plugin-specific config; shared config comes from the root build.gradle
-version = '2.3.0'
+version = '2.4.0'
 
 // PluginNameTest reads the Hub's properties file, so a change to it reruns the tests.
 tasks.named('test') { inputs.file('runelite-plugin.properties') }
