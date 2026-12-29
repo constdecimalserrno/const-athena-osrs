@@ -22,6 +22,7 @@ import java.util.stream.Collectors;
 import javax.inject.Inject;
 import net.runelite.api.ChatMessageType;
 import net.runelite.api.Client;
+import net.runelite.api.Constants;
 import net.runelite.api.GameState;
 import net.runelite.api.NPC;
 import net.runelite.api.NPCComposition;
@@ -78,7 +79,9 @@ public class ConstsExpPlugin extends Plugin
     static final String NAME = "consts-EXP";
     static final String DESCRIPTION = "The all-in-one XP helper: AFK alerts you can't sleep through, with presets per activity, Forestry events, a timer on each tree and Stealing Artefacts' guards.";
 
-    static final long LOGOUT_TIMEOUT_MS = TimeUnit.MINUTES.toMillis(25L);
+    // The game's logout after no click or key press: its own 5 minutes, or the 25 Stay Logged In asks for.
+    private static final int GAME_LOGOUT_MINUTES = 5;
+    private static final int STAY_LOGGED_IN_MINUTES = 25;
 
     private static final long MIN_REPEAT_INTERVAL_MS = 100L;
     private static final long MIN_FLASH_INTERVAL_MS = 50L;
@@ -263,6 +266,7 @@ public class ConstsExpPlugin extends Plugin
         mouseManager.registerMouseListener(0, clickListener);
         startupDelayUntilMillis = System.currentTimeMillis() + Math.max(0, config.startupDelayMs());
         xpWarmupTicks = XP_WARMUP_TICKS;
+        followStayLoggedIn();
         clientThread.invokeLater(() ->
         {
             if (client.getGameState() == GameState.LOGGED_IN && config.masterSwitch())
@@ -299,6 +303,7 @@ public class ConstsExpPlugin extends Plugin
     @Override
     protected void shutDown()
     {
+        setGameLogoutMinutes(GAME_LOGOUT_MINUTES);
         endSession();
         gotrAutopilot.setRunning(false);
         mouseManager.unregisterMouseListener(clickListener);
@@ -388,7 +393,24 @@ public class ConstsExpPlugin extends Plugin
             resetAlertState();
             evaluateAlerts();
             followGotrAutopilot();
+            followStayLoggedIn();
         });
+    }
+
+    // Stay Logged In is the Master Switch's exception: it isn't an alert, so it holds either way.
+    private void followStayLoggedIn()
+    {
+        setGameLogoutMinutes(targetGameLogoutMinutes());
+    }
+
+    private int targetGameLogoutMinutes()
+    {
+        return config.stayLoggedIn() ? STAY_LOGGED_IN_MINUTES : GAME_LOGOUT_MINUTES;
+    }
+
+    private void setGameLogoutMinutes(int minutes)
+    {
+        client.setIdleTimeout((int) (TimeUnit.MINUTES.toMillis(minutes) / Constants.CLIENT_TICK_LENGTH));
     }
 
     // GOTR Autopilot runs while its switch and the Master Switch are on.
@@ -1417,7 +1439,7 @@ public class ConstsExpPlugin extends Plugin
         return currentPreset().holdsIdleWhileAnimating(config) && getCurrentAnimationId() != -1;
     }
 
-    /** Time since the last click or key press: the clock Logout's warning and the game's 25-minute logout run on. */
+    /** Time since the last click or key press: the clock Logout's warning and the game's logout run on. */
     long getMillisSinceUserInteraction()
     {
         return System.currentTimeMillis() - lastUserInteractionMillis;
@@ -1431,7 +1453,11 @@ public class ConstsExpPlugin extends Plugin
 
     long getLogoutTimerRemainingMillis()
     {
-        return Math.max(0L, LOGOUT_TIMEOUT_MS - getMillisSinceUserInteraction());
+        int idleTimeoutTicks = client.getIdleTimeout();
+        long gameLogoutMillis = idleTimeoutTicks > 0
+            ? (long) idleTimeoutTicks * Constants.CLIENT_TICK_LENGTH
+            : TimeUnit.MINUTES.toMillis(targetGameLogoutMinutes());
+        return Math.max(0L, gameLogoutMillis - getMillisSinceUserInteraction());
     }
 
     long getPauseRemainingMillis()
