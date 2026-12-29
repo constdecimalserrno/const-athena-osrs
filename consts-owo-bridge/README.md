@@ -1,6 +1,6 @@
 # consts-OwO-Bridge
 
-Connects RuneLite to a local [OwO Mux](https://github.com/OwO-Workshop/owo-mux) instance over `~/Library/Application Support/owo/mux/control.sock`: shows RuneLite as a session in the OwO Mux sidebar, surfaces `consts-EXP` alerts and logged-out status, hands off alert chimes while connected, pixel-locks RuneLite into OwO Mux's center stage pane, and docks `consts-Models` Export Model viewer windows as separate OwO Mux sessions. Gracefully no-ops when OwO Mux is not installed or running.
+Connects RuneLite to a local [OwO Mux](https://github.com/OwO-Workshop/owo-mux) instance over `~/Library/Application Support/owo/mux/control.sock`: shows RuneLite as a session in the OwO Mux sidebar, surfaces `consts-EXP` alerts and logged-out status, hands off alert chimes while connected, pixel-locks RuneLite into OwO Mux's center stage pane, and docks `consts-Models` Export Model viewer windows as separate OwO Mux sessions. Gracefully no-ops when OwO Mux is not installed or running, and automatically yields window docking and `consts-EXP` chime control if OwO Core's `owo-osrs-bridge` (`dev.owo.osrs.OwoOsrsBridgePlugin`) is enabled in RuneLite.
 
 ## Sidebar panel
 
